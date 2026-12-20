@@ -226,7 +226,9 @@ def build_ffmpeg_args(
     Each of `scenes` is (the reel frame it starts at, its clip): a transparent 1080x1920 clip (scene_render), given
     to ffmpeg as an input of its own after the sound, so that its path stays out of the graph. setpts moves the clip
     to its frame and overlay lays it over the zoomed picture; eof_action=pass shows the picture as it is once the
-    clip ends. The captions are burnt in after the last overlay, over the cards."""
+    clip ends. The captions are burnt in after the last overlay, over the cards. Last, format makes the picture
+    yuv420p in limited range (luma 16-235), as the output spec asks: the picture of a full-range source (luma 0-255,
+    as some phones record) is converted there, not only marked."""
     if not shots:
         raise PipelineError("nothing to render: the reel has no segments")
     segments = [Segment(shot.start, shot.end) for shot in shots]
@@ -238,7 +240,7 @@ def build_ffmpeg_args(
         f"crop={w}:{h}:{x}:{y},"
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={WIDTH}x{HEIGHT}:fps={FPS}"
     )
-    captions = "subtitles=filename=captions.ass:fontsdir=fonts,format=yuv420p[v]"
+    captions = "subtitles=filename=captions.ass:fontsdir=fonts,format=pix_fmts=yuv420p:color_ranges=tv[v]"
     if scenes:
         chain, below = [f"{picture}[picture]"], "picture"
         for i, (start, _) in enumerate(scenes):
@@ -286,9 +288,10 @@ def _rate(value: object) -> Fraction | None:
 def check_output(path: Path, expected_s: float) -> list[str]:
     """What is wrong with the rendered file at `path` against the output spec, one sentence per problem
     (an empty list: nothing). `expected_s` is the length of the cut reel. The spec: 1080x1920, a constant 30
-    frames per second (r_frame_rate and avg_frame_rate both 30/1), H.264 in yuv420p, AAC at 48000 Hz in two
-    channels of at least 128000 bit/s, an overall bit rate under 25 Mbit/s, a file under 300 MB, a video
-    length within a frame and 0.02 s of `expected_s`, and an audio length within 0.05 s of the video's."""
+    frames per second (r_frame_rate and avg_frame_rate both 30/1), H.264 in yuv420p (limited range: ffprobe reports
+    a full-range H.264 file as yuvj420p), AAC at 48000 Hz in two channels of at least 128000 bit/s, an overall bit
+    rate under 25 Mbit/s, a file under 300 MB, a video length within a frame and 0.02 s of `expected_s`, and an
+    audio length within 0.05 s of the video's."""
     info = _ffprobe(path)
     streams, container = info.get("streams", []), info.get("format", {})
     videos = [s for s in streams if s.get("codec_type") == "video"]

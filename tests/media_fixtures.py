@@ -20,6 +20,8 @@ RECIPE_VERSION = 2  # bump when a recipe below changes, so cached clips are rebu
 AUDIO_KINDS = ("tone440", "mono", "two_tracks", "surround", None)
 FPS = 30
 HLG_TAGS = "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv"
+# The luma codes stay as they are and are marked full range (0-255), with the BT.709 tags.
+FULL_RANGE_TAGS = "setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 
 
 def _sine(hz: int, seconds: float) -> str:
@@ -55,7 +57,7 @@ def _audio_source(audio: str, hz: int, seconds: float, audio_gap: tuple[float, f
 
 
 def _build(out: Path, log: Path, *, w, h, seconds, audio, hdr, rotate, vfr, audio_delay, gray_counter,
-           video_delay=0.0, audio_gap=None) -> None:
+           video_delay=0.0, audio_gap=None, full_range=False) -> None:
     video = _video_source(w, h, seconds, gray_counter, vfr)
     args = ["-y", "-hide_banner", "-loglevel", "error"]
     if video_delay:
@@ -82,9 +84,11 @@ def _build(out: Path, log: Path, *, w, h, seconds, audio, hdr, rotate, vfr, audi
         ]
     else:
         args += [
-            "-vf", "format=yuv420p",
+            "-vf", "format=yuv420p" + ("," + FULL_RANGE_TAGS if full_range else ""),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         ]
+        if full_range:
+            args += ["-color_range", "pc", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     if vfr:
         args += ["-fps_mode", "passthrough"]
     if tones:
@@ -120,6 +124,7 @@ def make_clip(
     gray_counter: bool = False,
     video_delay: float = 0.0,
     audio_gap: tuple[float, float] | None = None,
+    full_range: bool = False,
 ) -> Path:
     """A small synthetic MP4 in `dest_dir`; the video is built once and cached under tests/.cache/.
 
@@ -135,6 +140,8 @@ def make_clip(
     video_delay: the video stream starts this many seconds after 0 (and still holds `seconds` of picture).
     audio_gap: (start, end) in seconds: the audio of that stretch is left out and the timestamps of the
         audio stream jump from `start` to `end` (to the nearest 21 ms audio frame); the file is as long as before.
+    full_range: H.264 in full range, tagged BT.709, as some phones record: the luma codes of the picture are the
+        ones above (gray_counter: 16 + 4 * (N % 50)), marked as 0-255 instead of 16-235 (ffprobe: yuvj420p, pc).
     """
     if audio not in AUDIO_KINDS:
         raise ValueError(f"audio must be one of {AUDIO_KINDS}, got {audio!r}")
@@ -142,12 +149,16 @@ def make_clip(
         raise ValueError(f"rotate must be a multiple of 90, got {rotate}")
     if (audio_delay or audio_gap) and audio is None:
         raise ValueError("audio_delay and audio_gap need an audio track")
+    if full_range and hdr:
+        raise ValueError("full_range is an SDR picture: it does not go with hdr")
     params = dict(w=w, h=h, seconds=seconds, audio=audio, hdr=hdr, rotate=rotate, vfr=vfr,
                   audio_delay=audio_delay, gray_counter=gray_counter)
     if video_delay:  # left out when 0, so the clips cached before this option existed keep their names
         params["video_delay"] = video_delay
     if audio_gap:  # same
         params["audio_gap"] = list(audio_gap)
+    if full_range:  # same
+        params["full_range"] = True
     key = hashlib.sha256(json.dumps([RECIPE_VERSION, params], sort_keys=True).encode()).hexdigest()[:16]
     cached = CACHE / f"clip-{key}.mp4"
     if not cached.exists():

@@ -1,6 +1,6 @@
 # 功能清單
 
-最後更新：2026-11-15
+最後更新：2026-12-20
 
 這份清單從使用者的角度記錄：目前能做什麼，還有哪些功能待開發。完整的設計見 `docs/superpowers/specs/2026-11-11-reels-workflow-design.md`；第 1 期做完之後的改版見 `docs/superpowers/specs/2026-11-12-phase1-revision-design.md`；審閱頁和改字幕見 `docs/superpowers/specs/2026-11-12-interactive-review-design.md`；推近見 `docs/superpowers/specs/2026-11-15-punch-in-design.md`；動畫卡片見 `docs/superpowers/specs/2026-11-15-remotion-foundation-design.md`，再三張卡見 `docs/superpowers/specs/2026-11-15-three-more-cards-design.md`，卡片的樣張見 `docs/superpowers/specs/2026-11-15-card-previews-design.md`，版本號見 `docs/superpowers/specs/2026-11-15-versioning-design.md`。
 
@@ -101,6 +101,15 @@
 - 每支影片的專案記下每一步是哪一版做的。回報問題時，Claude 會說出現在的版本，和這支影片每一步是哪一版做的。
 
 ## 待開發
+
+### 接下來要做的（依這個順序）
+
+1. 字幕劃重點：字幕裡選定的字變大、變黃色，黑框不變。
+   - 在審閱頁的逐字稿上選字、按「劃重點」；或在對話裡說「0:12 那句的『三個月』劃重點」。
+   - Claude 也可以先幫你挑（例如數字、關鍵名詞），標成建議，不要的取消。
+   - 放大的字照放大後的寬度斷行，不會超出畫面；分鏡稿網頁也標出重點字。
+2. 聲音更大、更清晰：現在的人聲處理把音量拉到社群影片常用的標準，之後要能更大聲、更飽滿（例如把大小聲拉近）。拿實際的影片比較過，再決定怎麼調。
+3. 定時推近：大約每 3 秒放大一點，再回到原尺寸，讓畫面不會從頭到尾都一樣。是瞬間跳，但帶一點漸進，不是生硬地一跳。做成可以打開的選項，預設不開。
 
 ### 第 2 期：動畫和補充畫面
 

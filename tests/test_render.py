@@ -322,7 +322,7 @@ def flat(segments: list[Segment]) -> list[Shot]:
 GRAPH = (
     "[0:v]setpts=PTS-STARTPTS,fps=30,select='gte(pts,0)*lt(pts,30)',setpts=N/30/TB,"
     "crop=1080:1920:0:0,zoompan=z='1':x='0':y='0':d=1:s=1080x1920:fps=30,"
-    "subtitles=filename=captions.ass:fontsdir=fonts,format=yuv420p[v]"
+    "subtitles=filename=captions.ass:fontsdir=fonts,format=pix_fmts=yuv420p:color_ranges=tv[v]"
 )
 
 # Frames 15-44 of the source at the base framing, then frames 60-104 punched in to 1.2 about (0.25, 0.5).
@@ -368,7 +368,7 @@ def test_the_graph_crops_the_base_window_and_zooms_each_shot(tmp_path):
         "crop=606:1080:656:0,"
         "zoompan=z='1+gte(on,30)*lt(on,75)*0.2':x='gte(on,30)*lt(on,75)*26':y='gte(on,30)*lt(on,75)*90'"
         ":d=1:s=1080x1920:fps=30,"
-        "subtitles=filename=captions.ass:fontsdir=fonts,format=yuv420p[v]"
+        "subtitles=filename=captions.ass:fontsdir=fonts,format=pix_fmts=yuv420p:color_ranges=tv[v]"
     )
 
 
@@ -420,7 +420,7 @@ def test_the_graph_overlays_each_scene_after_the_zoom_and_before_the_captions(tm
         "crop=1080:1920:0:0,zoompan=z='1':x='0':y='0':d=1:s=1080x1920:fps=30[picture];"
         "[2:v]setpts=PTS-STARTPTS+30/30/TB[scene0];[picture][scene0]overlay=eof_action=pass[with0];"
         "[3:v]setpts=PTS-STARTPTS+75/30/TB[scene1];[with0][scene1]overlay=eof_action=pass[with1];"
-        "[with1]subtitles=filename=captions.ass:fontsdir=fonts,format=yuv420p[v]"
+        "[with1]subtitles=filename=captions.ass:fontsdir=fonts,format=pix_fmts=yuv420p:color_ranges=tv[v]"
     )
     assert args[:args.index("-/filter_complex")] == [
         "-hide_banner", "-loglevel", "verbose", "-y", "-i", "/v.mov", "-i", "/c.wav",
@@ -1281,6 +1281,17 @@ def test_graph_turns_a_rotated_source_upright_before_it_scales(tmp_path):
     upright, rendered = raw_gray_frame(clip, 10), raw_gray_frame(out, 10)  # clip is decoded upright, 1080x1920
     assert upright.size == rendered.size == 1080 * 1920
     assert np.abs(upright - rendered).mean() < 2  # only encoder noise apart
+
+
+def test_graph_brings_a_full_range_source_to_limited_range(tmp_path):
+    """Some phones record in full range: luma 0-255 instead of 16-235 (ffprobe: yuvj420p, color_range pc). The reel is
+    limited range like any other, with each gray converted, not only marked: a full-range luma c becomes
+    16 + c * 219 / 255. The gray counter gives 50 grays, 16 + 4 * k, stored as full range."""
+    clip = make_clip(tmp_path / "src", seconds=2, gray_counter=True, full_range=True)
+    out = render_segments(tmp_path, clip, flat([Segment(0, 50 / FPS)]))
+    assert check_output(out, 50 / FPS) == []
+    expected = 16 + (16 + 4 * np.arange(50)) * 219 / 255
+    assert np.abs(corner_luma(out) - expected).max() <= 1
 
 
 def pattern_clip(dest: Path, w: int, h: int, seconds: float) -> tuple[Path, np.ndarray]:

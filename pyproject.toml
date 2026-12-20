@@ -1,6 +1,6 @@
 [project]
 name = "kacha"
-version = "0.2.1"
+version = "0.2.2"
 description = "Turns talking-head footage into captioned Instagram Reels."
 license = "Apache-2.0"
 license-files = ["LICENSE"]
