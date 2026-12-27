@@ -12,6 +12,8 @@ import {
   DIFF_CELLS,
   fieldAfterReload,
   hasUnsavedCaption,
+  highlightRuns,
+  isHighlighted,
   keepsOpenEditor,
   leadIn,
   litPieces,
@@ -23,11 +25,13 @@ import {
   playerClock,
   pollVersion,
   previewLine,
+  rangeAt,
   reelTime,
   SEAM_S,
   seekPoint,
   sentenceAt,
   skipTarget,
+  snapRange,
   sourceTime,
 } from "../../pipeline/review_page/logic.js";
 
@@ -446,4 +450,69 @@ test("sceneAt is the scene whose source span holds the time, from its start up t
   assert.equal(sceneAt(7, scenes), second);
   assert.equal(sceneAt(8, scenes), null);
   assert.equal(sceneAt(3, []), null);
+});
+
+// The characters `range` takes of `text`, counted in code points.
+const taken = (text, range) => (range === null ? null : Array.from(text).slice(...range).join(""));
+
+test("snapRange takes in the whole of a word or a number it touches, and nothing next to it", () => {
+  const text = "用 Notebook 做了1,500張圖";
+  assert.deepEqual(snapRange(text, 2, 5), [2, 10]); // Not
+  assert.equal(taken(text, snapRange(text, 14, 15)), "1,500"); // the 5 after the comma is in it
+  assert.equal(taken(text, snapRange(text, 11, 12)), "做");
+  assert.equal(taken(text, snapRange(text, 11, 14)), "做了1,500");
+  assert.equal(taken("早上9:30見", snapRange("早上9:30見", 5, 6)), "9:30");
+  assert.equal(taken("降到3.5成", snapRange("降到3.5成", 3, 4)), "3.5"); // the point alone
+});
+
+test("snapRange takes a word with a hyphen or an apostrophe whole", () => {
+  for (const [text, from, to, word] of [["改用GPT-4o跑", 2, 5, "GPT-4o"], ["連上Wi-Fi", 5, 7, "Wi-Fi"],
+    ["說don't就好", 5, 6, "don't"], ["說don’t就好", 1, 2, "don’t"]]) {
+    assert.equal(taken(text, snapRange(text, from, to)), word);
+  }
+  assert.equal(taken("省電-快充", snapRange("省電-快充", 0, 2)), "省電"); // not between Chinese words
+});
+
+test("snapRange drops spaces and separators at both ends and keeps those inside", () => {
+  const text = "亮度調低， 一天多撐";
+  assert.equal(taken(text, snapRange(text, 2, 6)), "調低");
+  assert.equal(taken(text, snapRange(text, 4, 8)), "一天");
+  assert.equal(taken(text, snapRange(text, 2, 8)), "調低， 一天");
+  assert.equal(snapRange(text, 4, 6), null); // ， and the space only
+  for (const mark of "，、；：。,;:. ") assert.equal(snapRange(`好${mark}好`, 1, 2), null, mark);
+  assert.equal(snapRange(text, 3, 3), null);
+});
+
+test("snapRange counts code points, so a character outside the BMP before the words moves nothing", () => {
+  const text = "𠮷野家的 menu 很長";
+  assert.deepEqual(snapRange(text, 1, 3), [1, 3]);
+  assert.deepEqual(snapRange(text, 6, 7), [5, 9]);
+  assert.equal(taken(text, snapRange(text, 6, 7)), "menu");
+});
+
+test("isHighlighted needs every character in a range", () => {
+  const ranges = [[0, 2], [4, 7]];
+  assert.equal(isHighlighted(ranges, 0, 2), true);
+  assert.equal(isHighlighted(ranges, 5, 6), true);
+  assert.equal(isHighlighted(ranges, 0, 3), false);
+  assert.equal(isHighlighted(ranges, 0, 7), false);
+  assert.equal(isHighlighted([], 0, 1), false);
+});
+
+test("rangeAt is the range that holds a character, or null", () => {
+  const ranges = [[0, 2], [4, 7]];
+  assert.deepEqual(rangeAt(ranges, 1), [0, 2]);
+  assert.equal(rangeAt(ranges, 2), null);
+  assert.deepEqual(rangeAt(ranges, 4), [4, 7]);
+  assert.equal(rangeAt(ranges, 7), null);
+});
+
+test("highlightRuns cuts a token where the highlight changes, at its place in the caption", () => {
+  assert.deepEqual(highlightRuns("撐", 3, [[3, 4]]), [{ text: "撐", from: 3, big: true }]);
+  assert.deepEqual(highlightRuns("撐", 3, []), [{ text: "撐", from: 3, big: false }]);
+  assert.deepEqual(highlightRuns("Notebook", 2, [[2, 5]]), [
+    { text: "Not", from: 2, big: true }, { text: "ebook", from: 5, big: false }]);
+  assert.deepEqual(highlightRuns("𠮷野家", 0, [[1, 2]]), [
+    { text: "𠮷", from: 0, big: false }, { text: "野", from: 1, big: true }, { text: "家", from: 2, big: false }]);
+  assert.deepEqual(highlightRuns("", 0, []), []);
 });

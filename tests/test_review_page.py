@@ -1,5 +1,5 @@
 """Tests for the review page files in pipeline/review_page (index.html, review.css and the script's modules:
-review.js, logic.js, shared.js, editor.js).
+review.js, logic.js, shared.js, editor.js, sound.js).
 
 logic.js holds the page's pure functions; they are tested with node --test (tests/js/), and their clock and reel
 time are checked against storyboard.clock and edit.map_time here. tests/js also runs the page's modules on a fake
@@ -8,7 +8,7 @@ node tests run here too; all of this skips where node is not installed. The rest
 loads nothing from the network, is light and Chinese, shows no id, says the server's texts word for word, and asks
 the server by relative URLs only. The script is split into modules that index.html does not load one by one:
 review.js (the views, the player, the changes and the start) imports shared.js (the page state, the requests, the
-notices) and editor.js (the caption editor) and logic.js; every import has to resolve to a route of the review
+notices) and editor.js (the caption editor), sound.js (the voice settings) and logic.js; every import has to resolve to a route of the review
 server, and the imports must not form a cycle.
 """
 
@@ -26,7 +26,7 @@ from pipeline.review_server import DENIED_TEXT, PAGE_DIR, PAGE_FILES, SERVER_ERR
 from pipeline.storyboard import clock
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ("review.js", "logic.js", "shared.js", "editor.js")  # the script of the page, one file for each module
+SCRIPTS = ("review.js", "logic.js", "shared.js", "editor.js", "sound.js")  # the script of the page, one file for each module
 FILES = ("index.html", "review.css", *SCRIPTS)
 NODE_TESTS = ROOT / "tests" / "js"
 
@@ -62,6 +62,14 @@ FIXED_TEXTS = (
     "打開所在的資料夾",
     "想用講的：回到 Claude 對話說「1:15 那段保留」也可以",
     "Claude 改了剪接設定，頁面已更新。",
+    "聲音",
+    "聽原音",
+    "回到預設",
+    "正在換聲音…",
+    "新的聲音做不出來，現在聽到的還是上一個設定。請回對話請 Claude 看看。",
+    "聲音：{}",
+    "正在換聲音，好了才能輸出",
+    "你還沒聽過這個聲音設定。",
 )
 ID = re.compile(r"(?<![A-Za-z0-9])[st]\d{2}(?!\d)")  # a sentence or candidate id: s01, t12
 
@@ -205,15 +213,15 @@ def test_the_page_says_the_server_texts_word_for_word():
 
 def test_the_page_asks_the_server_by_relative_urls():
     strings = script_strings()
-    for route in ("api/data", "api/state", "api/change", "api/approve", "api/reveal", "media/preview.mp4"):
+    for route in ("api/data", "api/state", "api/change", "api/approve", "api/reveal", "media/preview.mp4", "media/review.mp4"):
         assert route in strings, route
     assert not [text for text in strings if text.startswith("/")]
     assert 'request("POST", "api/reveal", {})' in read("review.js")  # JSON, as the server asks of every POST
     assert 'import {' in read("review.js") and 'from "./logic.js";' in read("review.js")
     index = read("index.html")
-    for reference in ('href="review.css"', '<script type="module" src="review.js"></script>',
-                      'src="media/review.mp4"'):
+    for reference in ('href="review.css"', '<script type="module" src="review.js"></script>'):
         assert reference in index, reference
+    assert not re.search(r"<video[^>]*\ssrc=", index)  # sound.js picks the first source: the treated sound
     assert 'url("font/caption.ttf")' in read("review.css")
 
 
@@ -228,6 +236,14 @@ def test_the_page_offers_caption_editing():
     assert "api/caption-lines" in strings
     assert re.search(r"^const PREVIEW_MS = 300;", js, re.MULTILINE)  # the lines are asked 300 ms after the typing
     assert "innerHTML" not in js and "insertAdjacentHTML" not in js
+
+
+def test_the_page_offers_highlighting():
+    strings = script_strings()
+    for text in ("劃重點", "取消重點", "從這裡播放", "一次劃一句，請只選同一句裡的字"):
+        assert text in strings, text
+    assert "重點字（拖曳選字，按「劃重點」）" in read("index.html")
+    assert "`存了之後，${quotedList(dropped)}的重點會拿掉`" in read("editor.js")
 
 
 def function_text(source: str, name: str) -> str:
@@ -306,7 +322,7 @@ def imports_of(name: str) -> list[str]:
     """The module specifiers the file `name` of the page imports, in order."""
     source = read(name)
     assert not re.search(r"\bimport\s*\(", source), name  # no dynamic import: the routes are fixed, the graph static
-    assert not re.search(r"^export\b[^;{]*\bfrom\b", source, re.MULTILINE), name  # no re-export from another file
+    assert not re.search(r"^export\b[^;]*?\bfrom\s*[\"']", source, re.MULTILINE), name  # no re-export from another file
     found = IMPORT.findall(source)
     # every import statement is one IMPORT reads (none in single quotes or over several lines that it would miss)
     assert len(re.findall(r"^import\b", source, re.MULTILINE)) == len(found), name
@@ -350,7 +366,7 @@ def test_the_modules_review_js_imports_run_no_startup_code():
     # with no page at all, as a test with a fake DOM does: node imports them here with no document, no fetch and no
     # timer, so they only declare what review.js uses.
     node = node_or_skip()
-    names = ("logic.js", "shared.js", "editor.js")
+    names = ("logic.js", "shared.js", "editor.js", "sound.js")
     code = "".join(f"import {json.dumps((PAGE_DIR / name).as_uri())};\n" for name in names)
     result = subprocess.run([node, "--input-type=module", "-e", code], cwd=ROOT, capture_output=True, text=True,
                             timeout=60)

@@ -1,6 +1,7 @@
 // What the modules of the review page share: the page's state (`page`), the helpers that build elements, the requests
-// to the review server (pipeline/review_server.py), the notice, and the questions about the state that both review.js
-// (the views, the player, the changes and the start) and editor.js (the caption editor) ask. This module imports
+// to the review server (pipeline/review_server.py), the notice, and the questions about the state that review.js
+// (the views, the player, the changes and the start), editor.js (the caption editor) and sound.js (the voice settings)
+// ask. This module imports
 // nothing, and it only declares: what it does with `page` and the DOM it does when a function is called, never when
 // the module is loaded, so importing it starts nothing. The one thing a request does that is not here, what the page
 // does when the server is gone, is review.js's, which hands it over with onServerGone before the page starts.
@@ -39,8 +40,17 @@ export const page = {
   editor: null, // the open caption editor (see openEditor in editor.js)
   numbered: new Set(), // the decisions whose number the transcript shows already (while it is built)
   stopAtReel: null, // a clip plays until this reel time
-  shown: { caption: null, lit: -1 }, // what the caption box shows
+  shown: { caption: null, lit: -1, raised: false }, // what the caption box shows; raised: it has a highlighted word
   nowSentence: null, // the sentence lit as playing
+  sound: null, // the treated sound of the edit as the server last named it: {id, ready, failed} (see sound.js)
+  treated: null, // the id of the treated sound the video plays, unless the user listens to the original one
+  heard: null, // the id of the last treated sound that loaded
+  brokenSounds: new Set(), // the ids of treated sounds that did not load
+  toldSound: null, // the id of the sound the notice said could not be heard
+  original: false, // 聽原音 is on
+  source: null, // the URL the video was given
+  swap: null, // while the video loads another source: {time, rate, playing}, which the new one takes over
+  soundCard: false, // the 聲音 card is open
   drops: 0, // how many times the page closed a caption editor that held text to save (see notifyUnlessDropped)
   pollTimer: null,
   noticeTimer: null,
@@ -154,6 +164,23 @@ export function editable() {
 // Whether a button that changes something works now: the edit can be changed and nothing is on its way.
 export function canChange() {
   return editable() && !page.busy;
+}
+
+// A stretch of a caption line ({ text, big, gap }) as the reel draws it: a highlighted one highlight_scale times as big
+// (in em, so it follows the size of the line), one with a gap highlight_gap_px from the one before it, and in the highlight colour in line mode; in word mode, where the spoken
+// words take that colour, `lit` says whether this one has been.
+export function captionPiece(piece, lit = false) {
+  const { caption_style: style, mode } = page.data;
+  const size = piece.big ? style.highlight_scale : 1; // an em of the piece is this many of the line's
+  const bright = lit || (piece.big && mode === "line");
+  return el("span", { style: { color: bright ? style.highlight : style.color,
+    ...(piece.big ? { fontSize: `${size}em` } : {}),
+    ...(piece.gap ? { marginLeft: `${style.highlight_gap_px / (style.size_px * size)}em` } : {}) } }, piece.text);
+}
+
+// The words `texts` in a sentence of the page: 「兩小時」、「調低」.
+export function quotedList(texts) {
+  return texts.map((text) => `「${text}」`).join("、");
 }
 
 // The row of sentence `id` in the transcript.

@@ -70,7 +70,7 @@ def test_a_taller_line_box_can_push_the_top_out_of_the_safe_area(tmp_path, monke
 
 def test_a_caption_box_that_fits_the_safe_area_exactly_is_accepted(tmp_path, monkeypatch):
     # 359 - 90 = 269. Captions this high leave no room for an animation zone above them.
-    top = custom_style(tmp_path, monkeypatch, name="top", without_scenes=True, bottom_px=359)
+    top = custom_style(tmp_path, monkeypatch, name="top", without_scenes=True, bottom_px=359, highlight_scale=1)
     bottom = custom_style(tmp_path, monkeypatch, name="bottom", bottom_px=1248)
     assert load_style(top)["captions"]["bottom_px"] == 359
     assert load_style(bottom)["captions"]["bottom_px"] == 1248
@@ -126,3 +126,56 @@ def test_the_caption_band_the_zone_is_checked_against_is_the_style_s_own(tmp_pat
     with pytest.raises(PipelineError, match=r"the animation zone \(y1 1040\) reaches the captions, whose 2 lines "
                                             r"start at 1028"):
         load_style(name)
+
+
+# ---- the size of highlighted words --------------------------------------------------------------------------------
+
+
+def test_highlighted_words_of_the_default_style_are_one_and_a_half_times_as_big():
+    assert load_style()["captions"]["highlight_scale"] == 1.5
+
+
+@pytest.mark.parametrize("scale", ["1.5", True, None, 0.9, 0, -1, [1.5]])
+def test_a_highlight_scale_that_is_no_number_from_1_is_refused(tmp_path, monkeypatch, scale):
+    name = custom_style(tmp_path, monkeypatch, highlight_scale=scale)
+    with pytest.raises(PipelineError) as refused:
+        load_style(name)
+    assert refused.value.message == "style custom: captions.highlight_scale must be a number from 1"
+
+
+def test_highlighted_words_of_the_default_style_have_a_gap_of_12_pixels():
+    assert load_style()["captions"]["highlight_gap_px"] == 12
+
+
+@pytest.mark.parametrize("gap", ["12", True, None, -1, [12]])
+def test_a_highlight_gap_that_is_no_number_from_0_is_refused(tmp_path, monkeypatch, gap):
+    name = custom_style(tmp_path, monkeypatch, highlight_gap_px=gap)
+    with pytest.raises(PipelineError) as refused:
+        load_style(name)
+    assert refused.value.message == "style custom: captions.highlight_gap_px must be a number from 0"
+
+
+def test_a_style_without_a_highlight_scale_is_refused(tmp_path, monkeypatch):
+    name = custom_style(tmp_path, monkeypatch)
+    path = tmp_path / "styles" / name / "style.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    del document["captions"]["highlight_scale"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(PipelineError, match="captions.highlight_scale must be a number from 1"):
+        load_style(name)
+
+
+def test_highlighted_words_that_reach_the_animation_zone_are_refused(tmp_path, monkeypatch):
+    name = custom_style(tmp_path, monkeypatch, highlight_scale=2.4)  # 1248 - 90 x 2.4 = 1032, above y1 1040
+    with pytest.raises(PipelineError) as refused:
+        load_style(name)
+    assert refused.value.message == (
+        "style custom: a caption line with highlighted words (highlight_scale 2.4) starts at 1032, above 1040")
+
+
+def test_highlighted_words_that_leave_the_safe_area_are_refused(tmp_path, monkeypatch):
+    name = custom_style(tmp_path, monkeypatch, without_scenes=True, bottom_px=400)  # 400 - 135 = 265, above 269
+    with pytest.raises(PipelineError) as refused:
+        load_style(name)
+    assert refused.value.message == (
+        "style custom: a caption line with highlighted words (highlight_scale 1.5) starts at 265, above 269")

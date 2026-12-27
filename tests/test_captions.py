@@ -6,6 +6,7 @@ FONT is the bold static font, the one the render uses. T and TR are the Meijia t
 import copy
 import itertools
 import re
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -33,6 +34,8 @@ from pipeline.captions import (
     build_events,
     caption_source,
     caption_top_px,
+    highlight_rise_px,
+    line_px,
     missing_glyphs,
     remap_units,
     text_px,
@@ -1445,3 +1448,272 @@ def test_caption_top_reads_bottom_px_and_the_line_height_from_the_style():
     assert caption_top_px(style) == 910
     style["captions"]["line_height_px"] = 100
     assert caption_top_px(style) == 900
+
+
+# ---- which characters can show -------------------------------------------------------------------
+
+
+def test_shown_chars_leaves_out_marks_separators_and_spaces():
+    text = "好， **重點**、3.5 吧。"
+    assert "".join(text[i] for i in sorted(captions.shown_chars(text))) == "好重點3.5吧"
+    assert captions.shown_chars("，、 。") == frozenset()
+
+
+# ---- line breaking with highlighted words ---------------------------------------------------------
+
+LIMIT_PX = 942  # the safe area (950 px) less the outline on both sides
+
+
+def marked(text: str, *words: str, style: dict | None = None) -> list[Line]:
+    """break_lines of `text` with the first place of each of `words` highlighted."""
+    units = [{"text": u.text, "span": list(u.span)} for u in split_units(text)]
+    ranges = [(text.index(word), text.index(word) + len(word)) for word in words]
+    return break_lines(text, units, FONT, style or load_style(), ranges)
+
+
+def big_text(line: Line) -> str:
+    return "".join(piece.text for piece in line.pieces if piece.big)
+
+
+def test_no_piece_is_big_without_a_highlight():
+    assert not any(piece.big for line in line_of("今天我們來聊短影音剪輯。") for piece in line.pieces)
+
+
+def test_the_pieces_of_a_highlight_are_big_and_the_others_are_not():
+    (line,) = marked("一天多撐兩小時。", "兩小時")
+    assert [(p.text, p.unit, p.big) for p in line.pieces] == [
+        ("一", 0, False), ("天", 1, False), ("多", 2, False), ("撐", 3, False),
+        ("兩", 4, True), ("小", 5, True), ("時", 6, True)]
+
+
+def test_a_line_that_no_longer_fits_with_its_highlight_becomes_two():
+    # 16 characters of 56 px: 896; each highlighted one adds 28, each of its sides that touches a plain one 12
+    text = "我們今天要用剪輯軟體把停頓剪掉吧"
+    assert len(marked(text)) == 1 and len(marked(text, "吧")) == 1 and len(marked(text, "剪")) == 2
+    lines = marked(text, "停頓剪")
+    assert len(lines) == 2 and "".join(line.text for line in lines) == text
+    assert "".join(big_text(line) for line in lines) == "停頓剪"
+
+
+def test_line_px_counts_a_highlighted_character_at_its_drawn_size():
+    (plain,), (line,) = marked("一天多撐兩小時"), marked("一天多撐兩小時", "兩小時")
+    assert line_px(plain, FONT, load_style()) == pytest.approx(7 * 56)
+    assert line_px(line, FONT, load_style()) == pytest.approx(4 * 56 + 12 + 3 * 84)
+
+
+def gaps(line: Line) -> str:
+    """The text of `line` with a | wherever there is a gap."""
+    return "".join(("|" if piece.gap else "") + piece.text for piece in line.pieces)
+
+
+@pytest.mark.parametrize("text, word, shown", [
+    ("我已經連續 15 天都早起", "連續 15 天", "我已經|連續 15 天|都早起"),
+    ("一天多撐兩小時", "兩小時", "一天多撐|兩小時"),    # none at the end of a line
+    ("一天多撐兩小時", "一天", "一天|多撐兩小時"),      # nor at its start
+    ("今年讀完了 20 本", "20 本", "今年讀完了 20 本"),  # nor beside a space
+    ("用 Notebook 做", "Not", "用 Notebook 做"),        # nor inside an English word
+    ("省了50%的電", "50", "省了|50|%的電"),
+])
+def test_a_highlight_keeps_a_gap_from_the_plain_characters_it_touches(text, word, shown):
+    (line,) = marked(text, word)
+    assert gaps(line) == shown
+
+
+def test_two_highlights_next_to_each_other_have_no_gap_between_them():
+    text = "一天多撐兩小時"
+    units = [{"text": u.text, "span": list(u.span)} for u in split_units(text)]
+    (line,) = break_lines(text, units, FONT, load_style(), [(2, 4), (4, 7)])
+    assert gaps(line) == "一天|多撐兩小時"
+
+
+def test_a_line_has_no_gap_without_a_highlight():
+    assert not any(piece.gap for line in line_of("今天我們來聊短影音剪輯。") for piece in line.pieces)
+
+
+def test_a_sentence_highlighted_as_a_whole_stays_inside_the_line_width():
+    text = "我們今天要用剪輯軟體把停頓剪掉然後再把字幕的重點字放大讓大家一眼就看到這支影片在講什麼"
+    lines = marked(text, text)
+    assert "".join(line.text for line in lines) == text
+    assert all(piece.big for line in lines for piece in line.pieces)
+    assert all(line_px(line, FONT, load_style()) <= LIMIT_PX for line in lines)
+
+
+def test_a_highlight_is_not_cut_where_another_break_gives_as_few_lines(monkeypatch):
+    monkeypatch.setattr("pipeline.captions.word_ends", everywhere)
+    text = "這一年的書單讀完二十本書真的非常開心啊"
+    first, second = marked(text)
+    word = first.text[-2:] + second.text[:2]  # the best break without a highlight falls inside this
+    assert [big_text(line) for line in marked(text, word)] in ([word, ""], ["", word])
+
+
+def test_a_number_and_its_unit_across_a_space_stay_on_one_line():
+    caption_dictionary()
+    for before in range(6, 16):
+        text = "一二三四五六七八九十一二三四五"[:before] + " 20 本" + "一二三四五六七八九十一二三四五"[before:]
+        holding = [big_text(line) for line in marked(text, "20 本") if big_text(line)]
+        assert holding == ["20 本"], (before, holding)
+
+
+def test_a_highlight_across_a_comma_is_big_on_both_captions():
+    first, second = marked("亮度調低，多撐兩小時", "調低，多撐")
+    assert (first.text, big_text(first), second.text, big_text(second)) == ("亮度調低", "調低", "多撐兩小時", "多撐")
+
+
+def test_part_of_a_word_can_be_big_and_keeps_its_share_of_the_time():
+    (line,) = marked("用 Notebook 做", "Not")
+    assert [(p.text, p.unit, p.big) for p in line.pieces] == [
+        ("用", 0, False), (" ", None, False), ("Not", 1, True), ("ebook", 1, False), (" ", None, False),
+        ("做", 2, False)]
+    assert [p.part for p in line.pieces if p.unit == 1] == [(0, 3 / 8), (3 / 8, 1)]
+
+
+def test_a_highlight_inside_a_word_makes_no_new_place_to_break():
+    text = "我們今天要用剪輯軟體 Notebook 做好"
+    for lines in (marked(text), marked(text, "Not")):
+        assert sum("Notebook" in line.text for line in lines) == 1
+
+
+def test_a_highlighted_word_wider_than_a_line_is_cut_as_a_long_word_is():
+    caption_dictionary()
+    lines = marked(f"你知道{LONG_WORD}", LONG_WORD)
+    assert "".join(line.text for line in lines) == f"你知道{LONG_WORD}"
+    assert all(line_px(line, FONT, load_style()) <= LIMIT_PX for line in lines)
+    assert len(lines) >= 3 and lines[-1].split_word and "".join(map(big_text, lines)) == LONG_WORD
+    assert_parts_tile(lines)
+
+
+def test_markdown_marks_inside_a_highlight_do_not_show():
+    text = "這**很重要**喔"
+    units = [{"text": u.text, "span": list(u.span)} for u in split_units(text)]
+    (line,) = break_lines(text, units, FONT, load_style(), [(0, 6)])  # 這**很重要
+    assert (line.text, big_text(line)) == ("這很重要喔", "這很重要")
+
+
+def test_an_enumeration_comma_or_a_space_inside_a_highlight_is_big_too():
+    (line,) = marked("亮度、背景都耗電", "亮度、背景")
+    assert big_text(line) == "亮度、背景"
+    (line,) = marked("讀完 20 本了", "20 本")
+    assert big_text(line) == "20 本"
+
+
+def test_an_event_has_the_highlights_of_the_edit():
+    times = [(i / 10, (i + 1) / 10) for i in range(7)]
+    sentence = timed_sentence("s01", "一天多撐兩小時", times)
+    e = {**NO_CUTS, "captions": {"mode": "line", "highlights": {"s01": [{"char": 4, "text": "兩小時"}]}}}
+    (one,) = build_events({"sentences": [sentence]}, e, [Segment(0, 1)], FONT, load_style())
+    assert big_text(one.line) == "兩小時" and one.times == pytest.approx([i / 10 for i in range(7)])
+
+
+def test_the_highlights_of_an_edit_are_places_in_the_changed_caption_text():
+    times = [(i / 10, (i + 1) / 10) for i in range(7)]
+    sentence = timed_sentence("s01", "一天多撐兩小時", times)
+    e = {**NO_CUTS, "captions": {"mode": "line", "text": {"s01": "撐兩小時"},
+                                 "highlights": {"s01": [{"char": 1, "text": "兩小時"}]}}}
+    (one,) = build_events({"sentences": [sentence]}, e, [Segment(0, 1)], FONT, load_style())
+    assert (one.line.text, big_text(one.line)) == ("撐兩小時", "兩小時")
+
+
+# ---- highlighted words in the ASS file ------------------------------------------------------------
+
+
+def highlight_event(start: float = 0.0, end: float = 2.0) -> Event:
+    """The caption 多撐兩小時 with 兩小時 highlighted, its characters spoken evenly from `start` to `end`."""
+    pieces = [Piece(c, i, big=i >= 2) for i, c in enumerate("多撐兩小時")]
+    return Event(start, end, Line(pieces), [start + (end - start) * i / 5 for i in range(5)])
+
+
+def test_a_highlighted_line_rises_by_what_the_font_grows_above_the_baseline():
+    ascent = TTFont(FONT)["hhea"].ascent / TTFont(FONT)["head"].unitsPerEm
+    assert highlight_rise_px(load_style(), FONT) == pytest.approx(ascent * 28) == pytest.approx(32.48)
+
+
+def test_ass_line_mode_draws_a_highlight_bigger_in_the_highlight_colour(tmp_path):
+    p = tmp_path / "c.ass"; write_ass([highlight_event(), event("今天開始", 2.0, 3.0)], load_style(), 1158, "line", p)
+    first, second = dialogues(p)
+    assert first.endswith("{\\an8\\pos(540,1125.15)}多撐{\\fs122\\1c&H0000D4FF&}兩小時")
+    assert second.endswith("{\\an8\\pos(540,1158)}今天開始")
+
+
+def test_ass_line_mode_goes_back_to_the_plain_size_and_colour_after_a_highlight(tmp_path):
+    line = Line([Piece("兩", 0, big=True), Piece("小", 1, big=True), Piece("時", 2)])
+    p = tmp_path / "c.ass"; write_ass([Event(0, 1, line, [0, 0.3, 0.6])], load_style(), 1158, "line", p)
+    assert dialogues(p)[0].endswith("}{\\fs122\\1c&H0000D4FF&}兩小{\\fs81\\1c&H00FFFFFF&}時")
+
+
+def test_ass_word_mode_draws_a_highlight_bigger_and_leaves_its_colour_to_the_karaoke(tmp_path):
+    p = tmp_path / "c.ass"; write_ass([highlight_event()], load_style(), 1158, "word", p)
+    row, = dialogues(p)
+    assert row.endswith("{\\an8\\pos(540,1125.15)}{\\k40}多{\\k40}撐{\\fs122}{\\k40}兩{\\k40}小{\\k40}時")
+    assert "\\1c" not in row
+
+
+def test_ass_puts_the_gap_after_the_last_character_before_it(tmp_path):
+    line = marked("我已經連續 15 天都早起", "連續 15 天")[0]
+    times = [None if piece.unit is None else i / 10 for i, piece in enumerate(line.pieces)]
+    one = Event(0, 2, line, times)
+    p = tmp_path / "c.ass"; write_ass([one], load_style(), 1158, "line", p)
+    assert dialogues(p)[0].endswith("}我已{\\fsp12}經{\\fsp0}{\\fs122\\1c&H0000D4FF&}連續 15 {\\fsp12}天{\\fsp0}"
+                                    "{\\fs81\\1c&H00FFFFFF&}都早起")
+    write_ass([one], load_style(), 1158, "word", p)
+    assert "{\\k10}{\\fsp12}經{\\fsp0}{\\fs122}{\\k10}連" in dialogues(p)[0]
+
+
+def test_ass_the_k_values_add_up_when_part_of_a_word_is_highlighted(tmp_path):
+    line = marked("用 Notebook 做", "Not")[0]
+    p = tmp_path / "c.ass"
+    write_ass([Event(0, 1, line, [0.0, None, 0.2, 0.5, None, 0.8])], load_style(), 1158, "word", p)
+    assert ks(p) == [20, 30, 30, 20]
+
+
+def drawn(tmp_path, events: list[Event], mode: str = "line") -> np.ndarray:
+    """The frame at 1 s of `events` burnt into a plain blue picture, as the render burns them (BGR)."""
+    style = load_style()
+    ass, png, log = tmp_path / "c.ass", tmp_path / "frame.png", tmp_path / "ffmpeg.log"
+    write_ass(events, style, caption_top_px(style), mode, ass)
+    run_ffmpeg(["-y", "-hide_banner", "-f", "lavfi", "-i", "color=c=blue:s=1080x1920:r=30:d=2",
+                "-vf", f"format=rgb24,subtitles=filename='{ass}':fontsdir='{style['dir'] / 'fonts'}'",
+                "-ss", "1", "-frames:v", "1", str(png)], log)
+    return cv2.imread(str(png)).astype(int)
+
+
+def rows(mask: np.ndarray) -> tuple[int, int]:
+    found = np.nonzero(mask.any(axis=1))[0]
+    assert found.size
+    return int(found.min()), int(found.max())
+
+
+def ink(picture: np.ndarray) -> dict[str, np.ndarray]:
+    blue, green, red = picture[..., 0], picture[..., 1], picture[..., 2]
+    return {"white": picture.min(axis=2) > 200, "yellow": (red > 200) & (green > 150) & (blue < 90),
+            "any": (blue < 100) | (picture.min(axis=2) > 200)}
+
+
+def test_libass_keeps_the_plain_words_where_they_are_and_grows_the_highlight_upwards(tmp_path):
+    plain = Event(0, 2, Line([Piece(c, i) for i, c in enumerate("今年讀完")]), [0, 0.1, 0.2, 0.3])
+    pieces = [*plain.line.pieces, *(Piece(c, 4 + i, big=True) for i, c in enumerate("本gy()"))]
+    before = ink(drawn(tmp_path, [plain]))
+    after = ink(drawn(tmp_path, [Event(0, 2, Line(pieces), [0.1 * i for i in range(9)])]))
+    assert not before["yellow"].any()
+    # the line starts at another fraction of a pixel, which can move an edge over the threshold by a row
+    assert np.abs(np.subtract(rows(after["white"]), rows(before["white"]))).max() <= 1
+    assert rows(after["yellow"])[0] < rows(after["white"])[0] - 10
+    assert rows(after["any"])[1] <= load_style()["captions"]["bottom_px"]
+
+
+def test_libass_draws_the_gap_as_wide_as_line_px_counts_it(tmp_path):
+    line = marked("我已經連續十五天都早起", "連續十五天")[0]
+    close = Line([replace(piece, gap=False) for piece in line.pieces])
+    times = [i / 10 for i in range(len(line.pieces))]
+    for mode in ("line", "word"):
+        widths = []
+        for each in (line, close):
+            columns = np.nonzero(ink(drawn(tmp_path, [Event(0, 2, each, times)], mode))["any"].any(axis=0))[0]
+            widths.append(int(columns[-1] - columns[0]))
+        assert widths[0] - widths[1] == pytest.approx(24, abs=1)
+    assert line_px(line, FONT, load_style()) - line_px(close, FONT, load_style()) == pytest.approx(24)
+
+
+def test_libass_word_mode_colours_a_highlight_when_it_is_spoken(tmp_path):
+    line = Line([Piece("多", 0), Piece("撐", 1), Piece("兩", 2, big=True), Piece("時", 3, big=True)])
+    colours = ink(drawn(tmp_path, [Event(0, 2, line, [0, 0.2, 0.4, 1.8])], "word"))  # at 1 s 時 is not spoken yet
+    assert rows(colours["white"])[0] < 1165 and rows(colours["yellow"])[0] < 1165     # both 兩 and 時 are big

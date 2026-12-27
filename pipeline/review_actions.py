@@ -1,16 +1,20 @@
 """The changes the review page makes to work/edit.json: apply_change(p, version, change) is the one entry point.
 
 A change is {"type": "cut", "trim": id, "cut": bool}, {"type": "remove", "sentence": id},
-{"type": "restore", "sentence": id} or {"type": "caption", "sentence": id, "text": str or null} (null: the sentence
-shows its own text again); anything else is refused. The page sends the version it saw (review_data.edit_version,
-of edit.json, transcript.json and trim.json together). apply_change refuses with NotReady while edit.json has not
+{"type": "restore", "sentence": id}, {"type": "caption", "sentence": id, "text": str or null} (null: the sentence
+shows its own text again) {"type": "highlight", "sentence": id, "from": n, "to": m, "on": bool} (the characters n
+to m, m not included, of the text its captions show, highlighted or not), {"type": "voice", "item": key, "value": value}
+(one setting of voice_settings.ITEMS) or {"type": "voice", "reset": true} (all of them back to the defaults); anything
+else is refused. The page sends the version it saw (review_data.edit_version, of edit.json, transcript.json and
+trim.json together). apply_change refuses with NotReady while edit.json has not
 passed validate on the files as they are now (Claude is changing it), with VersionConflict when the version is not
 the current one, before the files are read or once they are (Claude changed edit.json, or transcribe or trim ran
 again, since the page loaded it), and with ChangeRefused when the new edit would not validate. Nothing is written in
 any of these cases. The caller serialises the calls.
 
-The new edit is built from a copy of the one on disk (set_cut, remove_sentence, restore_sentence, set_caption never
-change the edit they are given) and checked in memory with edit.validate_edit before anything is written.
+The new edit is built from a copy of the one on disk (set_cut, remove_sentence, restore_sentence, set_caption,
+set_highlight, set_voice and reset_voice never change the edit they are given) and checked in memory with
+edit.validate_edit before anything is written.
 ChangeRefused carries Chinese text for the page: GLYPH_TEXT when the caption font lacks a character a new caption
 text shows (checked first, by caption_lines), INVISIBLE_TEXT when all it lacks are characters that show nothing of
 their own (a zero-width space pasted in), CAPTION_EMPTY_TEXT when a caption text would show nothing,
@@ -20,6 +24,9 @@ work/review.log, which is where Claude looks when the page said to ask it. Then 
 file of its own in work/, then os.replace, so a reader never sees half a file and two writers never share a temp
 file) and validate_project records the pass in state.json. preview_caption gives the lines a caption text would get,
 refused as its change would be, and writes nothing.
+
+A new caption text takes the highlights of its sentence along (highlights.moved): each stays on its words, and goes
+when they are not there any more. preview_caption names the ones that would go.
 
 Removing a sentence adds a cuts.extra range for it (reason review_text.REMOVED_REASON), drops its entry from
 sentences, and cuts the extra speech and the retakes of that sentence that were kept and are still in the reel: they
@@ -40,26 +47,30 @@ import unicodedata
 from contextlib import suppress
 from pathlib import Path
 
-from pipeline.captions import break_lines, missing_glyphs, remap_units
+from pipeline.captions import Line, break_lines, line_runs, missing_glyphs, remap_units
 from pipeline.edit import (
     NO_PIECE_LEFT_ERROR,
     build_segments,
+    caption_texts,
+    highlight_ranges,
     kept_sentences,
     require_valid,
     validate_edit,
     validate_project,
 )
 from pipeline.errors import PipelineError
+from pipeline.highlights import Range, moved, normalised, without
 from pipeline.project import Project, edit_stage, file_sha256, write_text_atomically
 from pipeline.review_data import NotReady, edit_version
 from pipeline.review_items import trims_in_reel
 from pipeline.review_text import REMOVED_REASON
 from pipeline.style import font_path, load_style
+from pipeline.voice_settings import ITEMS
 
 UNDO_FILE = "review-undo.json"
 LOG_FILE = "review.log"
 DEFAULT_SEM, DEFAULT_WEIGHT = "claim", "main"  # the labels of a sentence that has no saved entry
-CHANGE_TYPES = ("cut", "remove", "restore", "caption")  # the types of change the page sends
+CHANGE_TYPES = ("cut", "remove", "restore", "caption", "highlight", "voice")  # the types of change the page sends
 CUT_WITH_REMOVAL = ("extra", "retake")  # the kinds of candidate that go when the sentence they belong to goes
 CONFLICT_TEXT = "決定剛被更新過，請再看一次。"
 NOTHING_LEFT_TEXT = "至少要留下一句，這個改動沒有存。"
@@ -261,9 +272,80 @@ def set_caption(edit: dict, sid: str, text: str | None) -> dict:
     return new
 
 
-def caption_lines(edit: dict, transcript: dict, sid: str, text: str) -> list[str]:
+def _shown_text(edit: dict, transcript: dict, sid: str) -> str | None:
+    """The text the captions of sentence `sid` show: its caption text, else its own; None when there is no such
+    sentence."""
+    own = next((item["text"] for item in transcript["sentences"] if item["id"] == sid), None)
+    return None if own is None else caption_texts(edit).get(sid, own)
+
+
+def _with_ranges(edit: dict, sid: str, text: str, ranges: list[Range]) -> dict:
+    """A copy of `edit` whose captions.highlights has `ranges` of `text` for sentence `sid`; without any, the
+    sentence has no entry, and a captions.highlights left empty is dropped."""
+    new = copy.deepcopy(edit)
+    captions = new["captions"]
+    entries = {key: value for key, value in captions.get("highlights", {}).items() if key != sid}
+    if ranges:
+        entries[sid] = [{"char": lo, "text": text[lo:hi]} for lo, hi in ranges]
+    if entries:
+        captions["highlights"] = entries
+    else:
+        captions.pop("highlights", None)
+    return new
+
+
+def set_highlight(edit: dict, transcript: dict, sid: str, start: int, end: int, on: bool) -> dict:
+    """A copy of `edit` with the characters `start` to `end` (not included) of the text the captions of the kept
+    sentence `sid` show highlighted (`on`), joined with the highlights they meet, or not highlighted. Raises
+    ChangeRefused when the sentence is not kept, the characters are not in the text, or none of those to highlight
+    shows."""
+    if sid not in kept_sentences(edit, transcript):
+        raise ChangeRefused(reasons=[f"{_shown(sid)} is not a kept sentence"])
+    text = _shown_text(edit, transcript, sid)
+    if not 0 <= start < end <= len(text):
+        raise ChangeRefused(reasons=[f"no characters {start} to {end} in the caption of {_shown(sid)}"])
+    ranges = highlight_ranges(edit, sid)
+    if not on:
+        return _with_ranges(edit, sid, text, without(text, ranges, (start, end)))
+    if not normalised(text, [(start, end)]):
+        raise ChangeRefused(reasons=[f"characters {start} to {end} in the caption of {_shown(sid)} do not show"])
+    return _with_ranges(edit, sid, text, normalised(text, [*ranges, (start, end)]))
+
+
+def set_voice(edit: dict, item: object, value: object) -> dict:
+    """A copy of `edit` with the voice setting `item` at `value`, the others as they were. Raises ChangeRefused when
+    voice_settings has no such item or option."""
+    options = next(([value for value, _ in each.options] for each in ITEMS if each.key == item), [])
+    if value not in options:
+        raise ChangeRefused(reasons=[f"no voice setting {_shown(item)} with the value {_shown(value)}"])
+    new = copy.deepcopy(edit)
+    new.setdefault("voice", {})[item] = value
+    return new
+
+
+def reset_voice(edit: dict) -> dict:
+    """A copy of `edit` without voice settings: all of them are the defaults."""
+    new = copy.deepcopy(edit)
+    new.pop("voice", None)
+    return new
+
+
+def _with_caption(edit: dict, transcript: dict, sid: str, text: str | None) -> tuple[dict, list[str]]:
+    """(set_caption of `edit` with the highlights of the sentence moved to the new text, the texts of those that are
+    lost)."""
+    new = set_caption(edit, sid, text)
+    ranges = highlight_ranges(edit, sid)
+    old_text, new_text = (_shown_text(each, transcript, sid) for each in (edit, new))
+    if not ranges or old_text is None:
+        return new, []
+    kept, lost = moved(old_text, new_text, ranges)
+    return _with_ranges(new, sid, new_text, kept), lost
+
+
+def caption_lines(edit: dict, transcript: dict, sid: str, text: str) -> list[Line]:
     """The lines the captions of sentence `sid` show with the caption text `text`, as the render breaks them
-    (captions.break_lines over captions.remap_units, in the caption font of the edit's style); [] when there is no
+    (captions.break_lines over captions.remap_units, in the caption font of the edit's style, with the highlights
+    captions.highlights of `edit` has for it, places in `text`); [] when there is no
     such sentence (validate_edit refuses it). Raises ChangeRefused when the font lacks characters the lines show:
     GLYPH_TEXT with the visible ones, each once, in the order they show; INVISIBLE_TEXT when every one of them is
     invisible (_invisible), as GLYPH_TEXT would show nothing between its brackets. A character the lines do not
@@ -274,8 +356,8 @@ def caption_lines(edit: dict, transcript: dict, sid: str, text: str) -> list[str
     style = load_style(edit["style"])
     font = font_path(style, "bold" if style["captions"]["bold"] else "regular")
     units = remap_units(sentence["text"], sentence["units"], text)
-    lines = [line.text for line in break_lines(text, units, font, style)]
-    shown = "".join(lines)
+    lines = break_lines(text, units, font, style, highlight_ranges(edit, sid))
+    shown = "".join(line.text for line in lines)
     missing = missing_glyphs(shown, font)
     if missing:
         chars = "".join(dict.fromkeys(char for char in shown if char in missing))
@@ -315,26 +397,40 @@ def _is_caption(change: dict) -> bool:
             and (change["text"] is None or isinstance(change["text"], str)))
 
 
+def _is_highlight(change: dict) -> bool:
+    """Whether `change` is a change of a highlight: a sentence id, two whole numbers, and on or off."""
+    return (change.get("type") == "highlight" and isinstance(change.get("sentence"), str)
+            and type(change.get("from")) is int and type(change.get("to")) is int and type(change.get("on")) is bool)
+
+
 def _build(change: object, edit: dict, transcript: dict, trims: dict,
-           removed: dict[str, dict]) -> tuple[dict, dict[str, dict] | None]:
-    """(the new edit for `change`, the removed record to write: None when the change leaves the record alone). The
-    record may still hold sentences the new edit keeps (a restored one among them): apply_change leaves them out
-    (_still_removed). A change that is none of the four the page sends raises ChangeRefused; so does a caption text
+           removed: dict[str, dict]) -> tuple[dict, dict[str, dict] | None, list[str]]:
+    """(the new edit for `change`, the removed record to write: None when the change leaves the record alone, the
+    texts of the highlights that a new caption text takes off). The record may still hold sentences the new edit keeps (a restored one among them): apply_change leaves them out
+    (_still_removed). A change that is none of those the page sends raises ChangeRefused; so does a caption text
     with a character the caption font lacks (caption_lines), before anything else checks it."""
     if isinstance(change, dict):
         kind = change.get("type")
         if kind == "cut" and isinstance(change.get("trim"), str) and type(change.get("cut")) is bool:
-            return set_cut(edit, change["trim"], change["cut"]), None
+            return set_cut(edit, change["trim"], change["cut"]), None, []
         if kind == "remove" and isinstance(change.get("sentence"), str):
             new, entry = remove_sentence(edit, transcript, trims, change["sentence"])
-            return new, {**removed, change["sentence"]: entry}
+            return new, {**removed, change["sentence"]: entry}, []
         if kind == "restore" and isinstance(change.get("sentence"), str):
-            return restore_sentence(edit, transcript, change["sentence"], removed), removed
+            return restore_sentence(edit, transcript, change["sentence"], removed), removed, []
         if _is_caption(change):
+            new, dropped = _with_caption(edit, transcript, change["sentence"], change["text"])
             if change["text"] is not None:
-                caption_lines(edit, transcript, change["sentence"], change["text"])
-            return set_caption(edit, change["sentence"], change["text"]), None
-    raise ChangeRefused(reasons=[f"not a change of the page (cut, remove, restore or caption): {_shown(change)}"])
+                caption_lines(new, transcript, change["sentence"], change["text"])
+            return new, None, dropped
+        if _is_highlight(change):
+            return set_highlight(edit, transcript, change["sentence"], change["from"], change["to"],
+                                 change["on"]), None, []
+        if kind == "voice" and "item" in change and "value" in change:
+            return set_voice(edit, change["item"], change["value"]), None, []
+        if kind == "voice" and change.get("reset") is True:
+            return reset_voice(edit), None, []
+    raise ChangeRefused(reasons=[f"not a change of the page ({', '.join(CHANGE_TYPES)}): {_shown(change)}"])
 
 
 def _documents(p: Project) -> tuple[dict, dict, dict]:
@@ -347,7 +443,8 @@ def _documents(p: Project) -> tuple[dict, dict, dict]:
 
 def apply_change(p: Project, version: str, change: dict) -> dict:
     """Apply `change` (see the module text) to the edit the page saw as `version`; returns {"version": the new
-    version}. Raises NotReady, VersionConflict or ChangeRefused, and writes nothing, when the change cannot be
+    version}, with "dropped", the texts of the highlights that a new caption text took off, when there are any. Raises
+    NotReady, VersionConflict or ChangeRefused, and writes nothing, when the change cannot be
     applied. The caller holds the lock."""
     if edit_stage(p) is not None:
         raise NotReady()
@@ -360,7 +457,7 @@ def apply_change(p: Project, version: str, change: dict) -> dict:
     kind = change.get("type") if isinstance(change, dict) else None
     kind = kind if kind in CHANGE_TYPES else "change"  # what the log says: never text the page sent
     try:
-        new, removed = _build(change, edit, transcript, trims, _read_undo(p, hashes))
+        new, removed, dropped = _build(change, edit, transcript, trims, _read_undo(p, hashes))
         errors = validate_edit(new, transcript, trims)
         if errors:
             raise _refusal(errors)
@@ -371,19 +468,22 @@ def apply_change(p: Project, version: str, change: dict) -> dict:
     validate_project(p)
     if removed is not None:
         _write_undo(p, hashes, _still_removed(removed, new, transcript))
-    return {"version": edit_version(p)}
+    return {"version": edit_version(p), **({"dropped": dropped} if dropped else {})}
 
 
-def preview_caption(p: Project, sid: str, text: str) -> list[str]:
-    """The lines (caption_lines) the captions of sentence `sid` would show with the caption text `text`, for the
-    page to show while the user types; nothing is written or logged. Refuses as apply_change would refuse the
+def preview_caption(p: Project, sid: str, text: str) -> dict:
+    """{"lines": the lines (caption_lines) the captions of sentence `sid` would show with the caption text `text`,
+    each as its stretches {"text", "big", "gap"} (captions.line_runs), "dropped": the texts of the highlights that
+    saving it would take off}, for the page to show while the user types; nothing is written or logged. Refuses as apply_change would refuse the
     change {"type": "caption", "sentence": sid, "text": text} once the version matched: NotReady, or
     ChangeRefused with GLYPH_TEXT, CAPTION_EMPTY_TEXT or REFUSED_TEXT. Takes no lock: it reads only."""
     if edit_stage(p) is not None:
         raise NotReady()
     edit, transcript, trims = _documents(p)
-    lines = caption_lines(edit, transcript, sid, text)
-    errors = validate_edit(set_caption(edit, sid, text), transcript, trims)
+    new, dropped = _with_caption(edit, transcript, sid, text)
+    lines = caption_lines(new, transcript, sid, text)
+    errors = validate_edit(new, transcript, trims)
     if errors:
         raise _refusal(errors)
-    return lines
+    return {"lines": [[{"text": text, "big": big, "gap": gap} for text, big, gap in line_runs(line)] for line in lines],
+            "dropped": dropped}

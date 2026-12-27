@@ -1,12 +1,12 @@
 // A fake browser for the DOM tests of the review page (review_page.test.mjs): the part of the DOM the page's modules
-// use, a dialog and a video that only keep their state, sessionStorage, and timers that run only when a test moves
+// use, a dialog and a video that only keep their state, a selection a test sets, sessionStorage, and timers that run only when a test moves
 // the clock on. It is written by hand, so the tests need no npm package, and it is only as wide as the page needs: a
 // selector it cannot read throws instead of matching nothing.
 //
 // What it does as a browser does, because the tests depend on it: an event bubbles from its target up to the
-// document; click() on a disabled control does nothing; focus() on an element outside the page does nothing, and an
+// document; click() on a disabled control does nothing; focus() on an element outside the page or a disabled one does nothing, and an
 // element taken out of the page loses the focus (the body has it then); setting a field's value to another text puts
-// the caret at its end. There is no layout: every size and position is 0. The elements of index.html are found by
+// the caret at its end; a video given another source starts over, and says when it knows it (loadedmetadata). There is no layout: every size and position is 0. The elements of index.html are found by
 // their ids and hang flat under the body, as nothing the tests do depends on how they nest.
 
 // Every node of the page: Node is this class while the browser is installed (shared.js asks `instanceof Node`).
@@ -108,7 +108,7 @@ export class FakeElement extends FakeNode {
   dataset = {};
   style = { setProperty() {} };
   hidden = false;
-  disabled = false;
+  #disabled = false;
   childNodes = []; // elements, and strings for text
   parentNode = null;
   texts = []; // every text set with textContent, in order: what a notice or the banner has shown
@@ -130,6 +130,16 @@ export class FakeElement extends FakeNode {
 
   get classList() {
     return new ClassList(this);
+  }
+
+  get disabled() {
+    return this.#disabled;
+  }
+
+  // A control that is switched off loses the focus, as in a browser, and does not get it back when it is on again.
+  set disabled(off) {
+    this.#disabled = off;
+    if (off && this.ownerDocument.focused === this) this.ownerDocument.focused = null;
   }
 
   // The element in a message, as `<button#approve.btn.primary>`. A test compares elements with this rather than
@@ -253,7 +263,7 @@ export class FakeElement extends FakeNode {
   }
 
   focus() {
-    if (this.isConnected) this.ownerDocument.focused = this;
+    if (this.isConnected && !this.disabled) this.ownerDocument.focused = this;
   }
 
   getBoundingClientRect() {
@@ -300,7 +310,30 @@ class FakeVideo extends FakeElement {
   currentTime = 0;
   playbackRate = 1;
   seeking = false;
-  src = "";
+  sources = []; // every source it was given, in order
+  holding = false; // a test sets it to end the loading of a source itself, with finishLoad or failLoad
+
+  get src() {
+    return this.sources[this.sources.length - 1] ?? "";
+  }
+
+  // Another source starts from its beginning, paused (without a pause event) and at normal speed.
+  set src(url) {
+    this.sources.push(String(url));
+    this.currentTime = 0;
+    this.playbackRate = 1;
+    this.paused = true;
+    const load = this.sources.length;
+    if (!this.holding) queueMicrotask(() => load === this.sources.length && this.finishLoad());
+  }
+
+  finishLoad() {
+    this.dispatchEvent(new FakeEvent("loadedmetadata"));
+  }
+
+  failLoad() {
+    this.dispatchEvent(new FakeEvent("error"));
+  }
 
   play() {
     this.paused = false;
@@ -359,6 +392,56 @@ export class FakeDocument extends FakeNode {
   }
 }
 
+// ---- the selection ----------------------------------------------------------------------------------------------
+
+// window.getSelection(): what the user has selected, which a test sets with select(). Its ends are places in the text
+// of elements that hold text alone, an offset in UTF-16 units as in a browser; the text node a range names is made on
+// the spot, as the elements of this DOM hold their texts as strings.
+export class FakeSelection {
+  rangeCount = 0;
+  isCollapsed = true;
+  #range = null;
+
+  constructor(document) {
+    this.document = document;
+  }
+
+  removeAllRanges() {
+    this.rangeCount = 0;
+    this.isCollapsed = true;
+    this.#range = null;
+  }
+
+  // From `anchor` (where the press was) to `focus` (where it ended), either of which may come first in the page.
+  select(anchor, anchorOffset, focus, focusOffset) {
+    const order = this.#order();
+    const ends = [[anchor, anchorOffset], [focus, focusOffset]].sort(([a, i], [b, j]) => (
+      order.indexOf(a) - order.indexOf(b) || i - j));
+    const [[first, startOffset], [last, endOffset]] = ends;
+    const text = (node) => ({ nodeType: 3, parentNode: node });
+    this.rangeCount = 1;
+    this.isCollapsed = first === last && startOffset === endOffset;
+    this.#range = {
+      startContainer: text(first), startOffset, endContainer: text(last), endOffset,
+      intersectsNode: (node) => {
+        const held = order.filter((other) => node.contains(other)).map((other) => order.indexOf(other));
+        return held[0] <= order.indexOf(last) && held[held.length - 1] >= order.indexOf(first);
+      },
+    };
+  }
+
+  getRangeAt(index) {
+    if (index !== 0 || this.#range === null) throw new Error(`the selection has no range ${index}`);
+    return this.#range;
+  }
+
+  // Every element of the page in the order of the document.
+  #order() {
+    const visit = (node) => [node, ...node.children.flatMap(visit)];
+    return visit(this.document.body);
+  }
+}
+
 // ---- timers -----------------------------------------------------------------------------------------------------
 
 // setTimeout and clearTimeout on a clock that stands still until advance() moves it on.
@@ -408,6 +491,7 @@ export function settle() {
 export function installBrowser({ html, fetch }) {
   const document = new FakeDocument(html);
   const clock = new FakeClock();
+  const selection = new FakeSelection(document);
   const storage = new Map();
   const sessionStorage = {
     getItem: (key) => storage.get(key) ?? null,
@@ -417,7 +501,7 @@ export function installBrowser({ html, fetch }) {
   };
   const globals = {
     document,
-    window: { sessionStorage },
+    window: { sessionStorage, getSelection: () => selection },
     Node: FakeNode,
     CSS: { escape: (text) => String(text) }, // the ids of the tests need no escaping
     ResizeObserver: class {
@@ -434,6 +518,7 @@ export function installBrowser({ html, fetch }) {
   return {
     document,
     clock,
+    selection,
     sessionStorage: storage,
     restore() {
       for (const [name, descriptor] of saved) {

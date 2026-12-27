@@ -290,6 +290,12 @@ def fake_review_server(on_wait):
         def ensure_stills(self) -> None:
             pass
 
+        def ensure_sound(self) -> None:
+            pass
+
+        def finish_sound(self) -> None:
+            pass
+
         def start(self) -> str:
             return self.url
 

@@ -18,6 +18,13 @@ shown, inside a unit's span either (兩**小**時 as a caption text), by the rul
 (markdown_marks: **x**, __x__, ***x***, ~~x~~, `x`, *x* and a link's brackets); a lone * _ or ~ is text
 (5*3, file_name, 3~5). Spaces between Latin words or numbers and CJK stay as one half-width space.
 
+Highlighted words (captions.highlights of edit.json, places in the text the captions show) are drawn
+captions.highlight_scale times as big, and every width in pixels below is the drawn one; the 16-character limit counts
+them as any other. A blank inside a highlight is highlighted. A unit that is highlighted in part shows as one piece
+per stretch, each with its share of the unit's time (Piece.part); a highlight makes no new place to break. Between a
+highlighted character and a plain one next to it is a gap of captions.highlight_gap_px (Piece.gap), or their outlines
+would touch; there is none beside a blank, at the ends of a line, or inside a run of Latin letters and digits (_apart).
+
 Where a line may break: after a separator, and after ？ or ！ with the marks and closing quotes that
 follow it (a punctuation break); elsewhere across a space, or where a word ends (words.word_ends of the
 sentence text), but never after an opening mark, before a closing or terminating mark or a separator,
@@ -35,7 +42,7 @@ space or separator that goes shows on no line), and a line that starts or ends i
 other than right after such a space or separator, has split_word set.
 
 Of all the ways to break a clause the one taken is the best by, in this order: the fewest lines; the
-fewest short lines (2 characters wide or less, not counted when the whole clause is that short: such a
+fewest breaks inside a highlight; the fewest short lines (2 characters wide or less, not counted when the whole clause is that short: such a
 clause is one line); the fewest breaks that are not punctuation breaks (a break between two characters
 of a long word is one); the fewest lines after the first that start with a particle (PARTICLES: 的 地 得
 了 著 們 and the particles that end a sentence, by the first character, whatever word it starts); the
@@ -56,15 +63,25 @@ that are broken into lines and timed. The rules above hold for the new text as t
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
+from math import ceil
 from pathlib import Path
 from typing import NamedTuple
 
 from fontTools.ttLib import TTFont, TTLibError
 
-from pipeline.edit import LINE_BREAK_CHARS, Segment, caption_texts, kept_sentences, map_time, total_duration
+from pipeline.edit import (
+    LINE_BREAK_CHARS,
+    Segment,
+    caption_texts,
+    highlight_ranges,
+    kept_sentences,
+    map_time,
+    total_duration,
+)
 from pipeline.errors import PipelineError
 from pipeline.script import markdown_marks
 from pipeline.style import font_path
@@ -94,11 +111,14 @@ class Piece:
     """A piece of a caption line. `unit` is the index of the sentence unit it shows (units[unit] of
     transcript.json), None for punctuation and spaces. `part` is the share of the unit's time the piece
     takes, from and to, as fractions of it: (0, 1) for a whole unit, the share of its characters for a
-    piece of a unit cut across lines."""
+    piece of a unit cut across lines or highlighted in part. `big` says that the piece is highlighted, all of it;
+    `gap`, that a gap of captions.highlight_gap_px is between it and the piece before it (_apart)."""
 
     text: str
     unit: int | None
     part: tuple[float, float] = (0.0, 1.0)
+    big: bool = False
+    gap: bool = False
 
 
 @dataclass
@@ -145,16 +165,27 @@ def _metrics(path: str, mtime_ns: int) -> tuple[dict[int, int], int]:
 
 
 @lru_cache(maxsize=8)
-def _cell(path: str, mtime_ns: int) -> float:
-    """The cell height of the font in em: hhea ascent less (negative) descent over the units per em."""
+def _heights(path: str, mtime_ns: int) -> tuple[float, float]:
+    """The hhea ascent and the (negative) hhea descent of the font, in em."""
     try:
         font = TTFont(path)
         try:
-            return (font["hhea"].ascent - font["hhea"].descent) / font["head"].unitsPerEm
+            per_em = font["head"].unitsPerEm
+            return font["hhea"].ascent / per_em, font["hhea"].descent / per_em
         finally:
             font.close()
     except (OSError, TTLibError, KeyError) as error:
         raise PipelineError(f"cannot read the font {path}: {error}") from error
+
+
+def _ascent(path: str, mtime_ns: int) -> float:
+    return _heights(path, mtime_ns)[0]
+
+
+def _cell(path: str, mtime_ns: int) -> float:
+    """The cell height of the font in em: hhea ascent less (negative) descent."""
+    ascent, descent = _heights(path, mtime_ns)
+    return ascent - descent
 
 
 def _font_key(font: Path) -> tuple[str, int]:
@@ -169,11 +200,11 @@ def _font_metrics(font: Path) -> tuple[dict[int, int], int]:
     return _metrics(*_font_key(font))
 
 
-def _advance(text: str, font: Path) -> int:
+def _advance(text: str, font: Path, scale: float = 1) -> int:
     """The width of `text` in font units: the sum of the advance widths of `font`, one em for a character
-    the font has no glyph for. An integer, so widths add up and compare exactly."""
+    the font has no glyph for, each `scale` times as wide. An integer, so widths add up and compare exactly."""
     advances, per_em = _font_metrics(font)
-    return sum(advances.get(ord(c), per_em) for c in text)
+    return sum(round(advances.get(ord(c), per_em) * scale) for c in text)
 
 
 def text_px(text: str, font: Path, size_px: float) -> float:
@@ -181,6 +212,25 @@ def text_px(text: str, font: Path, size_px: float) -> float:
     the font has no glyph for counts as one em."""
     _, per_em = _font_metrics(font)
     return _advance(text, font) * size_px / per_em
+
+
+def line_runs(line: Line) -> list[tuple[str, bool, bool]]:
+    """The text of `line` as (text, highlighted, a gap before it) stretches in order, neighbours differing in the
+    second."""
+    runs: list[tuple[str, bool, bool]] = []
+    for piece in line.pieces:
+        if runs and runs[-1][1] == piece.big:
+            runs[-1] = (runs[-1][0] + piece.text, *runs[-1][1:])
+        else:
+            runs.append((piece.text, piece.big, piece.gap))
+    return runs
+
+
+def line_px(line: Line, font: Path, style: dict) -> float:
+    """The width of `line` in pixels as it is drawn, its highlighted pieces at their size and with their gaps."""
+    caps = style["captions"]
+    return sum(text_px(piece.text, font, caps["size_px"] * (caps["highlight_scale"] if piece.big else 1))
+               + (caps["highlight_gap_px"] if piece.gap else 0) for piece in line.pieces)
 
 
 def missing_glyphs(text: str, font: Path) -> set[str]:
@@ -207,6 +257,10 @@ class _Tok(NamedTuple):
     piece: Piece
     kind: str  # "unit", "open", "close", "term" (？！), "sep" (，、；：。,;: and .), "space" or "other"
     pos: int  # where it starts in the sentence text (for a letter of a unit, see _letters)
+    big: tuple[bool, ...] = ()  # for each character of piece.text whether it is highlighted; () when none is
+
+    def big_at(self, k: int) -> bool:
+        return bool(self.big) and self.big[k]
 
 
 def _kind(text: str, i: int) -> str:
@@ -235,6 +289,13 @@ def _kind(text: str, i: int) -> str:
     return "other"
 
 
+def shown_chars(text: str) -> frozenset[int]:
+    """The indexes of the characters of `text` that captions show as themselves: not the characters of a Markdown
+    mark, and not the spaces and separators, which show as one _blank or as nothing."""
+    marks = {i for lo, hi in markdown_marks(text) for i in range(lo, hi)}
+    return frozenset(i for i in range(len(text)) if i not in marks and _kind(text, i) not in ("space", "sep"))
+
+
 def _blank(separators: set[str]) -> str:
     """The one character a run of spaces and separators between two tokens shows, by the separators in it:
     SEPARATOR when one of them is not 、 (a caption ends there, so no line shows it), 、 when that is the only
@@ -244,8 +305,9 @@ def _blank(separators: set[str]) -> str:
     return ENUMERATION_COMMA if separators == {ENUMERATION_COMMA} else SEPARATOR
 
 
-def _unit_text(text: str, lo: int, hi: int, marks: set[int]) -> str:
-    """What a unit whose span is text[lo:hi] shows: the span as written without the characters of `marks`
+def _unit_text(text: str, lo: int, hi: int, marks: set[int], big: frozenset[int]) -> tuple[str, tuple[bool, ...]]:
+    """(what a unit whose span is text[lo:hi] shows, for each character of it whether it is highlighted: whether its
+    index is in `big`, for a blank the index of the first character of its run). What shows is the span as written without the characters of `marks`
     (the indexes of the Markdown marks of the text), with each run of spaces and separators in it (by _kind
     on the whole text, so 1,5 10:30 Node.js and ... stay as written) shown as _tidy shows such a run between
     two tokens: dropped after an opening mark or before a closing or terminating mark, elsewhere one _blank.
@@ -255,10 +317,12 @@ def _unit_text(text: str, lo: int, hi: int, marks: set[int]) -> str:
     shown = [i for i in range(lo, hi) if i not in marks]
     kinds = [_kind(text, i) for i in shown]
     out: list[str] = []
+    flags: list[bool] = []
     k = 0
     while k < len(shown):
         if kinds[k] not in ("space", "sep"):
             out.append(text[shown[k]])
+            flags.append(shown[k] in big)
             k += 1
             continue
         j = k
@@ -268,13 +332,15 @@ def _unit_text(text: str, lo: int, hi: int, marks: set[int]) -> str:
         after = kinds[j] if j < len(shown) else None
         if before != "open" and after not in ("close", "term"):
             out.append(_blank({text[shown[m]] for m in range(k, j) if kinds[m] == "sep"}))
+            flags.append(shown[k] in big)
         k = j
-    return "".join(out)
+    return "".join(out), tuple(flags)
 
 
-def _tokens(text: str, units: list[dict]) -> list[_Tok]:
+def _tokens(text: str, units: list[dict], big: frozenset[int] = frozenset()) -> list[_Tok]:
     """`text` as tokens: one per unit (the text of its span, as _unit_text shows it), one per other
-    character. The characters that markdown_marks finds are left out, inside a unit's span too."""
+    character. The characters that markdown_marks finds are left out, inside a unit's span too. `big` has the indexes
+    of the highlighted characters."""
     by_start = {}
     for index, unit in enumerate(units):
         lo, hi = unit["span"]
@@ -286,11 +352,12 @@ def _tokens(text: str, units: list[dict]) -> list[_Tok]:
     while i < len(text):
         if i in by_start:
             end, index = by_start[i]
-            toks.append(_Tok(Piece(_unit_text(text, i, end, marks), index), "unit", i))
+            shown, flags = _unit_text(text, i, end, marks, big)
+            toks.append(_Tok(Piece(shown, index), "unit", i, flags))
             i = end
             continue
         if i not in marks:
-            toks.append(_Tok(Piece(text[i], None), _kind(text, i), i))
+            toks.append(_Tok(Piece(text[i], None), _kind(text, i), i, (i in big,)))
         i += 1
     return toks
 
@@ -313,7 +380,7 @@ def _tidy(toks: list[_Tok]) -> list[_Tok]:
         after = toks[j].kind if j < len(toks) else None
         if before not in (None, "open") and after not in (None, "close", "term"):
             blank = _blank({t.piece.text for t in toks[i:j] if t.kind == "sep"})
-            out.append(_Tok(Piece(blank, None), "space" if blank == " " else "sep", toks[i].pos))
+            out.append(_Tok(Piece(blank, None), "space" if blank == " " else "sep", toks[i].pos, toks[i].big))
         i = j
     return out
 
@@ -359,25 +426,40 @@ class _Limits:
     chars: int
     px: float  # the widest a line may be: the safe area less the outline on both sides
     size: float
+    scale: float  # how many times as big a highlighted character is
+    gap: int  # the gap between a highlighted character and a plain one (_apart), in font units
 
-    def fits_text(self, text: str) -> bool:
-        return width_units(text) <= self.chars and text_px(text, self.font, self.size) <= self.px
+    def advance(self, toks: list[_Tok]) -> int:
+        """The width of `toks` as drawn, in font units, the separators and spaces at either end left out."""
+        shown = [(c, tok.big_at(k)) for tok in _trim(toks) for k, c in enumerate(tok.piece.text)]
+        plain, big = ("".join(c for c, marked in shown if marked == size) for size in (False, True))
+        gaps = sum(_apart(*left, *right) for left, right in zip(shown, shown[1:]))
+        return _advance(plain, self.font) + _advance(big, self.font, self.scale) + gaps * self.gap
 
     def fits(self, toks: list[_Tok]) -> bool:
         """Whether `toks` fit one line, the separators and spaces at either end left out."""
-        return self.fits_text(_shown(toks))
+        _, per_em = _font_metrics(self.font)
+        return width_units(_shown(toks)) <= self.chars and self.advance(toks) * self.size / per_em <= self.px
 
 
 def _limits(font: Path, style: dict) -> _Limits:
-    """The line limits of `style` (captions.max_chars_per_line, size_px, outline_px and the safe area),
-    measured with `font`."""
+    """The line limits of `style` (captions.max_chars_per_line, size_px, highlight_scale, highlight_gap_px,
+    outline_px and the safe area), measured with `font`."""
     caps, safe = style["captions"], style["safe_area"]
+    _, per_em = _font_metrics(font)
     return _Limits(font, caps["max_chars_per_line"], safe["x1"] - safe["x0"] - 2 * caps["outline_px"],
-                   caps["size_px"])
+                   caps["size_px"], caps["highlight_scale"], ceil(caps["highlight_gap_px"] * per_em / caps["size_px"]))
 
 
 def _is_word_char(c: str) -> bool:
     return c.isascii() and c.isalnum()
+
+
+def _apart(left: str, left_big: bool, right: str, right_big: bool) -> bool:
+    """Whether a gap is between the characters `left` and `right`, side by side in a line: one is highlighted and the
+    other not, neither is a blank, and they are not both of one run of Latin letters and digits."""
+    return (left_big != right_big and not left.isspace() and not right.isspace()
+            and not (_is_word_char(left) and _is_word_char(right)))
 
 
 def _can_cut(left: _Tok, right: _Tok, spaced: bool) -> bool:
@@ -464,7 +546,8 @@ def _letters(tok: _Tok) -> list[_Tok]:
     if size == 1:
         return [tok]
     blanks = {SEPARATOR: "sep", ENUMERATION_COMMA: "sep", " ": "space"} if tok.kind == "unit" else {}
-    return [_Tok(Piece(c, tok.piece.unit, (k / size, (k + 1) / size)), blanks.get(c, tok.kind), tok.pos + k)
+    return [_Tok(Piece(c, tok.piece.unit, (k / size, (k + 1) / size)), blanks.get(c, tok.kind), tok.pos + k,
+                 (tok.big_at(k),))
             for k, c in enumerate(tok.piece.text)]
 
 
@@ -504,14 +587,35 @@ def _split_wide(
     return out, moved, inside
 
 
-def _merged(pieces: list[Piece]) -> list[Piece]:
-    """`pieces` with each run of pieces of one unit joined into one piece, from the first's share of the
-    unit's time to the last's."""
+def _by_size(tok: _Tok) -> list[Piece]:
+    """The piece of `tok` as one piece per stretch of characters that are all highlighted or all not, each with the
+    share of the piece's time that its characters are of the piece's."""
+    piece, size = tok.piece, len(tok.piece.text)
+    starts = [k for k in range(size) if k == 0 or tok.big_at(k) != tok.big_at(k - 1)]
+    if len(starts) == 1:
+        return [replace(piece, big=tok.big_at(0))]
+    lo, hi = piece.part
+    at = [lo + (hi - lo) * k / size for k in starts] + [hi]
+    return [Piece(piece.text[a:b], piece.unit, (at[n], at[n + 1]), tok.big_at(a))
+            for n, (a, b) in enumerate(zip(starts, starts[1:] + [size]))]
+
+
+def _line_pieces(toks: list[_Tok]) -> list[Piece]:
+    """The pieces of the line that `toks` make, with its gaps."""
+    pieces = _merged(piece for tok in _trim(toks) for piece in _by_size(tok))
+    for left, right in zip(pieces, pieces[1:]):
+        right.gap = _apart(left.text[-1], left.big, right.text[0], right.big)
+    return pieces
+
+
+def _merged(pieces: Iterable[Piece]) -> list[Piece]:
+    """`pieces` with each run of pieces of one unit and one size joined into one piece, from the first's share of
+    the unit's time to the last's."""
     out: list[Piece] = []
     for piece in pieces:
-        if out and piece.unit is not None and out[-1].unit == piece.unit:
+        if out and piece.unit is not None and (out[-1].unit, out[-1].big) == (piece.unit, piece.big):
             last = out[-1]
-            out[-1] = Piece(last.text + piece.text, piece.unit, (last.part[0], piece.part[1]))
+            out[-1] = Piece(last.text + piece.text, piece.unit, (last.part[0], piece.part[1]), piece.big)
         else:
             out.append(piece)
     return out
@@ -520,15 +624,15 @@ def _merged(pieces: list[Piece]) -> list[Piece]:
 def _best_bounds(toks: list[_Tok], breaks: dict[int, bool], limits: _Limits) -> list[int]:
     """The bounds of the best lines of `toks` (0, the breaks taken, len(toks)), where `breaks` says where
     a line may break and whether that is a punctuation break. Best is, in this order: the fewest lines,
-    the fewest short lines, the fewest breaks that are not punctuation breaks, the fewest lines after the
+    the fewest breaks between two highlighted characters, the fewest short lines, the fewest breaks that are not punctuation breaks, the fewest lines after the
     first that start with one of PARTICLES, the least sum of squared differences between the line widths
     and their mean.
 
     Exact, by dynamic programming: first the fewest lines n, then over states (break reached, lines so far,
-    their total width), each keeping the least (short lines, breaks not at punctuation, lines that start
-    with a particle, sum of squared widths) of the ways to reach it. The total width is part of the state
+    their total width), each keeping the least (breaks inside a highlight, short lines, breaks not at
+    punctuation, lines that start with a particle, sum of squared widths) of the ways to reach it. The total width is part of the state
     because breaking at a separator or a space drops it, so breakings into n lines differ in total. Whatever
-    follows a state adds the same to each of those four sums and to the total, and the sum of squared
+    follows a state adds the same to each of those five sums and to the total, and the sum of squared
     differences from the mean is (n * sum(w²) - total²) / n, so the least of a state's ways is the least for
     every ending: keeping only it loses nothing. Widths are integers (font units), so every comparison is
     exact. A line starts with the token at its bound: no break is before a space or a separator."""
@@ -546,7 +650,7 @@ def _best_bounds(toks: list[_Tok], breaks: dict[int, bool], limits: _Limits) -> 
                 break
             shown = _shown(line)
             # a clause short as a whole fits one line and never gets here: its exemption needs no code
-            found.append((b, _advance(shown, limits.font), int(width_units(shown) <= SHORT_LINE)))
+            found.append((b, limits.advance(line), int(width_units(shown) <= SHORT_LINE)))
         lines.append(found)
 
     fewest = [len(bounds)] * (last + 1)
@@ -556,25 +660,27 @@ def _best_bounds(toks: list[_Tok], breaks: dict[int, bool], limits: _Limits) -> 
             fewest[b] = min(fewest[b], fewest[a] + 1)
     count = fewest[last]
 
-    # states[b][(lines so far, their total width)] = ((short, not punctuation, particle, squares), the state
-    # before)
+    # states[b][(lines so far, their total width)] = ((inside a highlight, short, not punctuation, particle,
+    # squares), the state before)
     states: list[dict] = [{} for _ in range(last + 1)]
-    states[0][(0, 0)] = ((0, 0, 0, 0), None)
+    states[0][(0, 0)] = ((0, 0, 0, 0, 0), None)
     for a in range(last):
         for (made, total), (cost, _) in states[a].items():
             for b, width, short in lines[a]:
                 if made + 1 > count or (b == last) != (made + 1 == count):
                     continue
+                cut = int(b < last and toks[bounds[b] - 1].big_at(-1) and toks[bounds[b]].big_at(0))
                 plain = int(b < last and not breaks[bounds[b]])
                 particle = int(b < last and toks[bounds[b]].piece.text[:1] in PARTICLES)
-                step = (cost[0] + short, cost[1] + plain, cost[2] + particle, cost[3] + width * width)
+                step = (cost[0] + cut, cost[1] + short, cost[2] + plain, cost[3] + particle,
+                        cost[4] + width * width)
                 key = (made + 1, total + width)
                 if key not in states[b] or step < states[b][key][0]:
                     states[b][key] = (step, (a, (made, total)))
 
-    def overall(item) -> tuple[int, int, int, int]:
+    def overall(item) -> tuple[int, ...]:
         (_, total), (cost, _) = item
-        return cost[0], cost[1], cost[2], count * cost[3] - total * total
+        return *cost[:4], count * cost[4] - total * total
 
     _, (_, came) = min(states[last].items(), key=overall)
     taken = [last]
@@ -585,25 +691,28 @@ def _best_bounds(toks: list[_Tok], breaks: dict[int, bool], limits: _Limits) -> 
     return [bounds[k] for k in reversed(taken)]
 
 
-def break_lines(text: str, units: list[dict], font: Path, style: dict) -> list[Line]:
+def break_lines(
+    text: str, units: list[dict], font: Path, style: dict, highlights: Sequence[tuple[int, int]] = ()
+) -> list[Line]:
     """The caption lines of a sentence, broken by the rules of the module text. `text` and `units` (each
     with a `span` into `text`) are those of a transcript.json sentence; `font` is the static font the
     render uses; the limits come from style captions.max_chars_per_line, size_px, outline_px and the safe
-    area. The result has the pieces of every unit, in order (a unit cut across lines one on each of its
+    area. `highlights` are the highlighted stretches of `text`, each (from, to). The result has the pieces of every unit, in order (a unit cut across lines one on each of its
     lines), and no line is empty. A clause too wide for one line needs the caption dictionary (word_ends
     raises PipelineError without it)."""
     limits = _limits(font, style)
     lines: list[Line] = []
     ends: frozenset[int] | None = None
-    for clause in _clauses(_open_units(_tidy(_tokens(text, units)))):
+    big = frozenset(i for lo, hi in highlights for i in range(lo, hi))
+    for clause in _clauses(_open_units(_tidy(_tokens(text, units, big)))):
         if limits.fits(clause):
-            lines.append(Line(_merged([tok.piece for tok in _trim(clause)])))
+            lines.append(Line(_line_pieces(clause)))
             continue
         if ends is None:
             ends = word_ends(text)
         toks, breaks, inside = _split_wide(clause, _breaks(clause, ends), limits)
         bounds = _best_bounds(toks, breaks, limits)
-        lines.extend(Line(_merged([tok.piece for tok in _trim(toks[a:b])]), split_word=a in inside or b in inside)
+        lines.extend(Line(_line_pieces(toks[a:b]), split_word=a in inside or b in inside)
                      for a, b in zip(bounds, bounds[1:]))
     return lines
 
@@ -739,7 +848,7 @@ def _schedule(rows: list[_Row], total: float, frame: float) -> tuple[list[float]
 
 def build_events(transcript: dict, edit: dict, segments: list[Segment], font: Path, style: dict) -> list[Event]:
     """The caption events of the kept sentences, in script order, one per line, on the cut reel (see the
-    module text), of the text caption_source gives for each. A sentence that was not spoken or that
+    module text), of the text caption_source gives for each, with its highlights. A sentence that was not spoken or that
     cuts.extra removes has none."""
     hold, frame = style["captions"]["hold_s"], 1 / style["canvas"]["fps"]
     total = total_duration(segments)
@@ -749,7 +858,7 @@ def build_events(transcript: dict, edit: dict, segments: list[Segment], font: Pa
         if sentence["id"] not in kept:
             continue
         text, units = caption_source(sentence, edit)
-        for line in break_lines(text, units, font, style):
+        for line in break_lines(text, units, font, style, highlight_ranges(edit, sentence["id"])):
             row = _row(sentence["id"], line, units, segments, hold, total)
             if row is not None:
                 rows.append(row)
@@ -774,6 +883,13 @@ def caption_top_px(style: dict) -> int:
     the box lies inside the safe area."""
     caps = style["captions"]
     return caps["bottom_px"] - caps["line_height_px"]
+
+
+def highlight_rise_px(style: dict, font: Path) -> float:
+    """How much higher than caption_top_px a line with highlighted words starts, in pixels, so that its baseline and
+    its other words stay where they are: what the bigger size adds above the baseline (the hhea ascent of `font`)."""
+    caps = style["captions"]
+    return _ascent(*_font_key(font)) * caps["size_px"] * (caps["highlight_scale"] - 1)
 
 
 # ---- ASS --------------------------------------------------------------------------------------
@@ -825,13 +941,25 @@ def _karaoke(event: Event) -> list[int | None]:
     return values
 
 
-def _dialogue(event: Event, top_px: int, mode: str, x: int) -> str:
+def _dialogue(event: Event, top: float, mode: str, x: int, sizes: tuple[str, str], gap_px: float) -> str:
+    """The Dialogue line of `event`, its top at `top`. `sizes` are the tags that start a stretch of plain and of
+    highlighted pieces; the line starts plain. A gap of `gap_px` is spacing (\\fsp, which goes after a character) on the
+    last character before it."""
     text = ""
     values = _karaoke(event) if mode == "word" else [None] * len(event.line.pieces)
-    for piece, value in zip(event.line.pieces, values):
-        text += (f"{{\\k{value}}}" if value is not None else "") + _escape(piece.text)
+    big = False
+    pieces = event.line.pieces
+    for piece, value, following in zip(pieces, values, [*pieces[1:], None]):
+        if piece.big != big:
+            big = piece.big
+            text += f"{{{sizes[big]}}}"
+        text += f"{{\\k{value}}}" if value is not None else ""
+        if following is not None and following.gap:
+            text += f"{_escape(piece.text[:-1])}{{\\fsp{gap_px:g}}}{_escape(piece.text[-1])}{{\\fsp0}}"
+        else:
+            text += _escape(piece.text)
     return (f"Dialogue: 0,{ass_time(event.start)},{ass_time(event.end)},{STYLE_NAME},,0,0,0,,"
-            f"{{\\an8\\pos({x},{top_px})}}{text}")
+            f"{{\\an8\\pos({x},{round(top, 2):g})}}{text}")
 
 
 def write_ass(
@@ -839,7 +967,10 @@ def write_ass(
 ) -> None:
     """Write the captions as an ASS file at `path` (UTF-8). `mode` "line" shows each line in the colour
     `color`; "word" shows it in `color` and turns each unit to `highlight` as it is spoken (\\k tags).
-    Every line sits with its top centre at (canvas width / 2, top_px) and is never wrapped.
+    Every line sits with its top centre at (canvas width / 2, top_px) and is never wrapped. Highlighted pieces are
+    highlight_scale times as big, and in `highlight` from the start in "line" mode ("word" colours them as the
+    others); a line with some starts higher (see highlight_rise_px), which keeps its other words in place, and
+    has a gap of highlight_gap_px where a piece says so (Piece.gap).
 
     `size_px` is the em of the text. libass takes the ASS Fontsize as the height of the font's cell (hhea
     ascent less descent, 1.448 em for Noto Sans TC), so the file gets size_px times that, read from
@@ -854,7 +985,15 @@ def write_ass(
     color = ass_color(caps["color"])
     primary, secondary = (color, color) if mode == "line" else (ass_color(caps["highlight"]), color)
     top = round(top_px)
-    fontsize = round(caps["size_px"] * _cell(*_font_key(font if font is not None else font_path(style, "bold"))))
+    font = font if font is not None else font_path(style, "bold")
+    fontsize = round(caps["size_px"] * _cell(*_font_key(font)))
+    big_size = round(caps["size_px"] * caps["highlight_scale"] * _cell(*_font_key(font)))
+    sizes = f"\\fs{fontsize}", f"\\fs{big_size}"
+    if mode == "line":
+        sizes = f"{sizes[0]}\\1c{color}&", f"{sizes[1]}\\1c{ass_color(caps['highlight'])}&"
+    # highlight_rise_px, for the sizes the file gets: they are whole numbers, and the baselines must meet
+    ascent, descent = _heights(*_font_key(font))
+    rise = (big_size - fontsize) * ascent / (ascent - descent)
     row = [STYLE_NAME, style["fonts"]["family"], fontsize, primary, secondary, ass_color(caps["outline_color"]),
            "&H00000000", -1 if caps["bold"] else 0, 0, 0, 0, 100, 100, 0, 0, 1, caps["outline_px"], 0, 8,
            safe["x0"], canvas["w"] - safe["x1"], 0, 1]
@@ -874,6 +1013,7 @@ def write_ass(
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-        *(_dialogue(event, top, mode, canvas["w"] // 2) for event in events),
+        *(_dialogue(event, top - rise if any(piece.big for piece in event.line.pieces) else top, mode,
+                    canvas["w"] // 2, sizes, caps["highlight_gap_px"]) for event in events),
     ]
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -24,6 +24,7 @@ from pipeline.edit import (
     Segment,
     build_segments,
     caption_texts,
+    highlight_ranges,
     kept_sentences,
     load_document,
     load_edit,
@@ -121,7 +122,7 @@ def test_future_keys_are_exactly_the_three(T, TR):
 
 
 def test_the_optional_key_and_the_words_a_note_is_made_of():
-    assert OPTIONAL_KEYS == ("notes", "punch_in", "scenes")
+    assert OPTIONAL_KEYS == ("notes", "punch_in", "scenes", "voice")
     assert (NOTE_PREFIX, NOTE_REASON) == ("建議", "。因為")
 
 
@@ -1493,3 +1494,125 @@ def test_validate_warns_of_a_scene_the_cuts_hide_after_the_punch_in_warnings(edi
 def test_punch_in_must_be_an_object(T, TR):
     assert validate_edit({**default_edit(T, TR), "punch_in": [1.1]}, T, TR) == [
         "punch_in: must be an object, got an array"]
+
+
+# ---- voice ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("voice", [
+    {},
+    {"even": "mid"},
+    {"denoise": "off", "even": "mid", "clarity": "more", "loudness": "louder"},
+], ids=["empty", "one", "all"])
+def test_voice_settings_are_taken(T, TR, voice):
+    assert validate_edit({**default_edit(T, TR), "voice": voice}, T, TR) == []
+
+
+@pytest.mark.parametrize(("voice", "error"), [
+    ([], "voice: must be an object, got an array"),
+    ({"bass": "mid"}, "voice.bass: unknown key"),
+    ({"even": "strong"}, "voice.even: 'strong' is not one of off, mid"),
+    ({"even": 2}, "voice.even: 2 is not one of off, mid"),
+])
+def test_voice_settings_that_do_not_exist_are_refused(T, TR, voice, error):
+    assert validate_edit({**default_edit(T, TR), "voice": voice}, T, TR) == [error]
+
+
+# ---- captions.highlights ----------------------------------------------------------------------
+
+BRIGHT = "其實把亮度調低，一天可以多撐兩小時。"
+
+
+@pytest.fixture(scope="module")
+def bright():
+    """(transcript, trims) of a script whose first sentence is BRIGHT."""
+    return transcript_and_trims(BRIGHT + "第二句話。", asr="其實把亮度調低一天可以多撐兩小時第二句話")
+
+
+def highlighted(documents, value) -> list[str]:
+    transcript, trims = documents
+    e = default_edit(transcript, trims)
+    e["captions"]["highlights"] = value
+    return validate_edit(e, transcript, trims)
+
+
+@pytest.mark.parametrize("items", [
+    [{"char": 14, "text": "兩小時"}],
+    [{"char": 0, "text": "其實"}, {"char": 2, "text": "把"}],                       # they touch
+    [{"char": 5, "text": "調低，一天"}],                                            # across a comma
+])
+def test_highlights_that_match_the_caption_are_taken(bright, items):
+    assert highlighted(bright, {"s01": items}) == []
+
+
+@pytest.mark.parametrize("value, error", [
+    ([], "captions.highlights: must be an object, got an array"),
+    ({"s99": [{"char": 0, "text": "好"}]}, "captions.highlights.s99: not a spoken sentence"),
+    ({"s01": {}}, "captions.highlights.s01: must be an array of highlights, got an object"),
+    ({"s01": []}, "captions.highlights.s01: must not be empty"),
+    ({"s01": ["兩小時"]}, "captions.highlights.s01[0]: must be an object, got a string"),
+    ({"s01": [{"char": 14}]}, "captions.highlights.s01[0].text: missing"),
+    ({"s01": [{"text": "兩小時"}]}, "captions.highlights.s01[0].char: missing"),
+    ({"s01": [{"char": 14, "text": "兩小時", "size": 2}]}, "captions.highlights.s01[0].size: unknown key"),
+    ({"s01": [{"char": -1, "text": "。"}]}, "captions.highlights.s01[0].char: must be a whole number from 0, got -1"),
+    ({"s01": [{"char": True, "text": "實"}]},
+     "captions.highlights.s01[0].char: must be a whole number from 0, got True"),
+    ({"s01": [{"char": "14", "text": "兩小時"}]},
+     "captions.highlights.s01[0].char: must be a whole number from 0, got '14'"),
+    ({"s01": [{"char": 14, "text": 3}]}, "captions.highlights.s01[0].text: must be a string, got a number"),
+    ({"s01": [{"char": 14, "text": ""}]}, "captions.highlights.s01[0].text: must not be empty"),
+    ({"s01": [{"char": 13, "text": "兩小時"}]},
+     "captions.highlights.s01[0]: the caption has '撐兩小' at char 13, not '兩小時'"),
+    ({"s01": [{"char": 99, "text": "兩小時"}]},
+     "captions.highlights.s01[0]: the caption has '' at char 99, not '兩小時'"),
+    ({"s01": [{"char": 7, "text": "，"}]}, "captions.highlights.s01[0].text: must have a character to show"),
+    ({"s01": [{"char": 14, "text": "兩小時"}, {"char": 0, "text": "其實"}]},
+     "captions.highlights.s01[1]: must come after highlights[0] and not overlap it"),
+    ({"s01": [{"char": 0, "text": "其實把亮"}, {"char": 2, "text": "把亮度調"}]},
+     "captions.highlights.s01[1]: must come after highlights[0] and not overlap it"),
+])
+def test_a_highlight_that_does_not_fit_the_caption_is_refused(bright, value, error):
+    assert highlighted(bright, value) == [error]
+
+
+def test_a_word_that_is_there_twice_is_told_apart_by_its_place():
+    documents = transcript_and_trims("早起的人睡得早。", asr="早起的人睡得早")
+    assert highlighted(documents, {"s01": [{"char": 0, "text": "早"}]}) == []
+    assert highlighted(documents, {"s01": [{"char": 6, "text": "早"}]}) == []
+
+
+def test_a_highlight_is_checked_against_the_changed_caption_text(bright):
+    transcript, trims = bright
+    e = default_edit(transcript, trims)
+    e["captions"] |= {"text": {"s01": "多撐兩小時"}, "highlights": {"s01": [{"char": 2, "text": "兩小時"}]}}
+    assert validate_edit(e, transcript, trims) == []
+    e["captions"]["highlights"]["s01"][0]["char"] = 14                       # its place in the sentence's own text
+    assert validate_edit(e, transcript, trims) == [
+        "captions.highlights.s01[0]: the caption has '' at char 14, not '兩小時'"]
+
+
+def test_a_removed_sentence_keeps_its_highlights(bright):
+    transcript, trims = bright
+    e = default_edit(transcript, trims)
+    e["cuts"]["extra"] = [extra("s01", "s01")]
+    e["sentences"] = [s for s in e["sentences"] if s["id"] != "s01"]
+    e["captions"]["highlights"] = {"s01": [{"char": 14, "text": "兩小時"}]}
+    assert validate_edit(e, transcript, trims) == []
+
+
+def test_a_malformed_caption_text_does_not_stop_the_check_of_the_highlights(bright):
+    transcript, trims = bright
+    e = default_edit(transcript, trims)
+    e["captions"] |= {"text": {"s01": 5}, "highlights": {"s01": [{"char": 14, "text": "兩小時"}]}}
+    assert validate_edit(e, transcript, trims) == ["captions.text.s01: must be a string, got a number"]
+
+
+def test_highlight_ranges_reads_what_is_there_and_ignores_what_is_malformed():
+    good = {"captions": {"highlights": {"s01": [{"char": 0, "text": "其實"}, {"char": 14, "text": "兩小時"}]}}}
+    assert highlight_ranges(good, "s01") == [(0, 2), (14, 17)]
+    assert highlight_ranges(good, "s02") == []
+    for value in (None, [], "s01", {"s01": None}, {"s01": {}}, {"s01": [3]}, {"s01": [{"char": "0", "text": "其"}]},
+                  {"s01": [{"char": 0, "text": 5}]}, {"s01": [{"char": True, "text": "其"}]}):
+        assert highlight_ranges({"captions": {"highlights": value}}, "s01") == [], value
+    for edit in ({}, None, [], {"captions": None}):
+        assert highlight_ranges(edit, "s01") == [], edit

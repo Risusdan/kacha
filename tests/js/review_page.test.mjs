@@ -21,12 +21,14 @@ const REFUSED_TEXT = "這個改動會讓剪接設定出錯，沒有存。請回�
 const UNSAVED_CAPTION_TEXT = "改的字幕還沒存，先按「儲存」或「取消」，再按同意。";
 const UNSAVED_OPEN_TEXT = "改的字幕還沒存，先按「儲存」或「取消」，再改別句。";
 const CAPTION_DROPPED_TEXT = "剪接設定剛被更新，你改到一半的字幕沒有存。";
+const SOUND_FAILED_TEXT = "新的聲音做不出來，現在聽到的還是上一個設定。請回對話請 Claude 看看。";
+const ORIGINAL_FAILED_TEXT = "處理過的聲音做不出來，現在聽到的是原音。請回對話請 Claude 看看。";
 
 // ---- the data and the server ------------------------------------------------------------------------------------
 
 const STYLE = {
   size_px: 56, color: "#FFFFFF", highlight: "#FFD400", outline_color: "#000000", outline_px: 4, bold: true,
-  top_px: 1158, canvas_w: 1080, canvas_h: 1920,
+  top_px: 1158, canvas_w: 1080, canvas_h: 1920, highlight_scale: 1.5, highlight_rise_px: 32.48, highlight_gap_px: 12,
 };
 
 // A kept sentence as GET api/data gives it: `text`, said from `start` at 0.2 s a character (the full stop has no time).
@@ -37,6 +39,7 @@ function sentence(id, time, start, text, more = {}) {
   return {
     id, state: "kept", time, start, end: start + (chars.length - 1) * 0.2, asr: false, recognised: false,
     caption_edited: false, text, caption: text, original: text, script: text, note: null, removal: null, tokens,
+    highlights: [],
     ...more,
   };
 }
@@ -54,8 +57,25 @@ function pageData() {
       sentence("s04", "0:07.5", 7.5, "最後記得存檔。"),
     ],
     trims: [], cuts: 0, nav: { decisions: [], listen: [], asr: ["s03"] },
+    voice: {
+      items: [
+        voiceItem("denoise", "去雜音", "專業麥克風可以關掉", { off: "關", light: "輕", mid: "中" }),
+        voiceItem("even", "拉近大小聲", "小聲的字變清楚，停頓的雜音也會大一點", { off: "關", mid: "中" }),
+      ],
+      value: { denoise: "mid", even: "mid" }, is_default: true, text: "預設",
+    },
   };
 }
+
+function voiceItem(key, label, hint, options) {
+  return { key, label, hint, options: Object.entries(options).map(([value, name]) => ({ value, label: name })) };
+}
+
+// The treated sound of an edit as the server names it: ready to play, still being made, or failed.
+const soundOf = (letter, state = "ready") => (
+  { id: letter.repeat(16), ready: state === "ready", failed: state === "failed" });
+const urlOf = (letter) => `media/voice/${letter.repeat(16)}.mp4`;
+const ORIGINAL_URL = "media/review.mp4";
 
 // The state of the server as GET api/state gives it, without the version.
 function statusOf(state, step = null) {
@@ -69,8 +89,10 @@ function statusOf(state, step = null) {
 class FakeServer {
   data = pageData();
   status = statusOf("editing");
+  sound = soundOf("a");
   requests = [];
   change = (body) => this.applyChange(body.change);
+  lines = (body) => ({ lines: [[{ text: body.text, big: false }]], dropped: [] });
 
   fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
@@ -81,9 +103,9 @@ class FakeServer {
   };
 
   answer(route, body) {
-    if (route === "GET api/data") return [200, { ...this.data, ...this.status }];
-    if (route === "GET api/state") return [200, { version: this.data.version, ...this.status }];
-    if (route === "POST api/caption-lines") return [200, { lines: [body.text] }];
+    if (route === "GET api/data") return [200, { ...this.data, ...this.status, sound: this.sound }];
+    if (route === "GET api/state") return [200, { version: this.data.version, ...this.status, sound: this.sound }];
+    if (route === "POST api/caption-lines") return [200, this.lines(body)];
     if (route === "POST api/change") return this.change(body);
     if (route === "POST api/approve") {
       this.status = statusOf("working", "storyboard");
@@ -101,6 +123,15 @@ class FakeServer {
     return this.data.sentences.find((item) => item.id === id);
   }
 
+  // The voice settings change, and the sound they ask for is still to be made: the next letter's.
+  setVoice(value) {
+    const voice = this.data.voice;
+    Object.assign(voice.value, value);
+    voice.is_default = voice.value.denoise === "mid" && voice.value.even === "mid";
+    voice.text = voice.is_default ? "預設" : "改過的設定";
+    this.sound = soundOf(String.fromCharCode(this.sound.id.charCodeAt(0) + 1), "pending");
+  }
+
   newVersion() {
     this.data.version = `v${Number(this.data.version.slice(1)) + 1}`;
     return this.data.version;
@@ -112,13 +143,18 @@ class FakeServer {
     this.newVersion();
   }
 
-  // A change the page sends, applied as the server would: a sentence's caption text, or its removal.
+  // A change the page sends, applied as the server would: a sentence's caption text, its one highlight, or its
+  // removal, or the voice settings.
   applyChange(change) {
     const item = this.sentence(change.sentence);
     if (change.type === "caption") {
       Object.assign(item, { caption: change.text ?? item.original, caption_edited: change.text !== null });
     } else if (change.type === "remove") {
       Object.assign(item, { state: "removed", removal: { by_page: true, reason: "在審閱頁拿掉" } });
+    } else if (change.type === "highlight") {
+      item.highlights = change.on ? [[change.from, change.to]] : [];
+    } else if (change.type === "voice") {
+      this.setVoice(change.reset ? { denoise: "mid", even: "mid" } : { [change.item]: change.value });
     } else {
       throw new Error(`the fake server does not apply ${change.type}`);
     }
@@ -233,7 +269,7 @@ describe("the confirm dialog approves the version it showed", () => {
     const { server } = await openPage();
     await press($("approve"));
     assert.equal($("confirm").open, true);
-    assert.equal($("confirm-body").textContent, "新長 0:10.0，剪掉 0 段。0:05.0 那一句的字幕照辨識的字出，錯字會留在成品裡。");
+    assert.equal($("confirm-body").textContent, "新長 0:10.0，剪掉 0 段。聲音：預設。0:05.0 那一句的字幕照辨識的字出，錯字會留在成品裡。");
     await poll();
     assert.equal($("confirm").open, true);
     await press($("confirm-go"));
@@ -792,5 +828,778 @@ describe("the player lays the still of a card over the video while its scene pla
     at(3);
     assert.equal($("scene-still").hidden, true);
     assert.equal($("scene").textContent, LABEL);
+  });
+});
+
+// ---- highlights -------------------------------------------------------------------------------------------------
+
+// Put the video at source time `t`, paused.
+function videoAt(t) {
+  const video = $("video");
+  video.currentTime = t;
+  video.dispatchEvent(new FakeEvent("timeupdate"));
+}
+
+// The words of the caption of sentence `id` in the transcript, and the one that holds character `index` (code points).
+const words = (id) => row(id).querySelectorAll("[data-from]");
+function word(id, index) {
+  const found = words(id).filter((node) => {
+    const from = Number(node.dataset.from);
+    return from <= index && index < from + Array.from(node.textContent).length;
+  });
+  assert.equal(found.length, 1, `one word holds character ${index} of ${id}`);
+  return found[0];
+}
+
+function pressDown(node) {
+  node.dispatchEvent(new FakeEvent("pointerdown", { button: 0 }));
+  node.dispatchEvent(new FakeEvent("mousedown", { button: 0 }));
+}
+
+// A drag from the start of `first` to the end of `last` (or back): the press, the selection it makes, the release, and
+// the click a browser sends after it.
+async function drag(first, last, backwards = false) {
+  const ends = [[first, 0], [last, last.textContent.length]];
+  if (backwards) ends.reverse();
+  const [[from, start], [to, end]] = ends;
+  pressDown(from);
+  browser.selection.select(from, start, to, end);
+  to.dispatchEvent(new FakeEvent("mouseup", { button: 0 }));
+  to.click();
+  await settle();
+}
+
+// A press and release of `node` without a drag.
+async function tap(node) {
+  pressDown(node);
+  node.dispatchEvent(new FakeEvent("mouseup", { button: 0 }));
+  node.click();
+  await settle();
+}
+
+const popButtons = () => $("pop").querySelectorAll("button").map((node) => node.textContent);
+const highlightsSent = (server) => server.sent("POST api/change").map((body) => body.change);
+const HL = (sentence, from, to, on) => ({ type: "highlight", sentence, from, to, on });
+
+describe("a selection in the transcript is highlighted", () => {
+  for (const backwards of [false, true]) {
+    test(`劃重點 sends the selected characters, dragged ${backwards ? "backwards" : "forwards"}`, async () => {
+      const { server } = await openPage();
+      await drag(word("s02", 3), word("s02", 4), backwards);
+      assert.equal($("pop").hidden, false);
+      assert.deepEqual(popButtons(), ["劃重點"]);
+      await press(buttonIn($("pop"), "劃重點"));
+      assert.deepEqual(server.sent("POST api/change"), [{ version: "v1", change: HL("s02", 3, 5, true) }]);
+      assert.equal($("pop").hidden, true);
+      assert.deepEqual(words("s02").filter((node) => node.classList.contains("hl")).map((node) => node.textContent),
+        ["把", "亮"]);
+    });
+  }
+
+  test("marks and labels inside the selection are not caption text and move nothing", async () => {
+    const server = new FakeServer();
+    const s02 = server.sentence("s02");
+    const trim = (id, more) => ({ id, start: 3, end: 3.2, time: "0:03.0", label: "", text: "", cut: true, suggest_cut: true,
+      decision: false, listen: false, listen_note: null, note: "", number: null, ...more });
+    server.data.trims = [trim("t01", { number: 1, decision: true }), trim("t02"), trim("t03")];
+    server.data.nav.decisions = ["t01"];
+    s02.tokens[4].trim = "t01"; // 亮 is in a decision's mark, which starts with its number
+    s02.tokens.splice(5, 0, { k: "pause", trim: "t02", text: "停頓 0.8 秒" }, { k: "trim", trim: "t03", text: "那個" });
+    await openPage(server);
+    assert.equal(row("s02").querySelector(".num").textContent, "1");
+    await drag(word("s02", 3), word("s02", 7));
+    await press(buttonIn($("pop"), "劃重點"));
+    assert.deepEqual(highlightsSent(server), [HL("s02", 3, 8, true)]);
+  });
+
+  test("a character outside the BMP before the selection counts as one", async () => {
+    const server = new FakeServer();
+    server.data.sentences[1] = sentence("s02", "0:02.5", 2.5, "𠮷野家的亮度。");
+    await openPage(server);
+    await drag(word("s02", 4), word("s02", 5));
+    await press(buttonIn($("pop"), "劃重點"));
+    assert.deepEqual(highlightsSent(server), [HL("s02", 4, 6, true)]);
+  });
+
+  test("a part of a word takes the whole word, and the full stop at the end stays out", async () => {
+    const server = new FakeServer();
+    const s02 = sentence("s02", "0:02.5", 2.5, "打開 app。");
+    s02.tokens = [...s02.tokens.slice(0, 2), { k: "char", text: " " },
+      { k: "unit", text: "app", start: 3.1, end: 3.5, trim: null }, { k: "char", text: "。" }];
+    server.data.sentences[1] = s02;
+    await openPage(server);
+    const app = word("s02", 4);
+    pressDown(app);
+    browser.selection.select(app, 1, word("s02", 6), 1);
+    word("s02", 6).dispatchEvent(new FakeEvent("mouseup", { button: 0 }));
+    await press(buttonIn($("pop"), "劃重點"));
+    assert.deepEqual(highlightsSent(server), [HL("s02", 3, 6, true)]);
+  });
+
+  test("a selection that is all highlighted offers 取消重點, one that is so in part 劃重點", async () => {
+    const server = new FakeServer();
+    server.sentence("s02").highlights = [[3, 6]];
+    await openPage(server);
+    await drag(word("s02", 2), word("s02", 4));
+    assert.deepEqual(popButtons(), ["劃重點"]);
+    await drag(word("s02", 4), word("s02", 5));
+    assert.deepEqual(popButtons(), ["取消重點"]);
+    await press(buttonIn($("pop"), "取消重點"));
+    assert.deepEqual(highlightsSent(server), [HL("s02", 4, 6, false)]);
+  });
+
+  test("a selection over two sentences shows the hint and no button", async () => {
+    await openPage();
+    await drag(word("s01", 6), word("s02", 2));
+    assert.equal($("pop").hidden, false);
+    assert.equal($("pop").textContent, "一次劃一句，請只選同一句裡的字");
+    assert.deepEqual(popButtons(), []);
+  });
+
+  test("a selection that takes only the full stop of the sentence before is one of the next sentence", async () => {
+    await openPage();
+    await drag(word("s01", 9), word("s02", 2));
+    assert.deepEqual(popButtons(), ["劃重點"]);
+  });
+
+  test("a selection of only marks, one outside the transcript and one in the popover show nothing", async () => {
+    const { server } = await openPage();
+    await drag(word("s02", 8), word("s02", 8)); // 。
+    assert.equal($("pop").hidden, true);
+    await drag($("lengths"), $("cuts"));
+    assert.equal($("pop").hidden, true);
+    await drag(word("s02", 3), word("s02", 4));
+    const button = buttonIn($("pop"), "劃重點");
+    pressDown(button); // the selection is still there
+    button.dispatchEvent(new FakeEvent("mouseup", { button: 0 }));
+    assertSame(buttonIn($("pop"), "劃重點"), button, "the button under the press");
+    button.click();
+    await settle();
+    assert.equal(highlightsSent(server).length, 1);
+  });
+
+  test("the click that ends a drag neither plays nor opens another card; the next click does", async () => {
+    const { server } = await openPage();
+    await drag(word("s03", 0), word("s03", 1)); // its words open the typo card
+    assert.deepEqual(popButtons(), ["劃重點"]);
+    await drag(word("s02", 0), word("s02", 1));
+    assert.equal($("video").paused, true);
+    await tap(word("s02", 5)); // the press takes the selection away
+    assert.equal($("pop").hidden, true);
+    assert.equal($("video").paused, false);
+    assert.ok(Math.abs($("video").currentTime - 3.5) < 0.01);
+    assert.deepEqual(highlightsSent(server), []);
+  });
+
+  test("the buttons are off while a change is on its way, and new data closes the card", async () => {
+    const { server, page } = await openPage();
+    await drag(word("s02", 3), word("s02", 4));
+    server.claude(changesCaption("s01", "今天來聊兩個小技巧。"));
+    await poll();
+    assert.equal($("pop").hidden, true);
+    page.busy = true;
+    await drag(word("s02", 3), word("s02", 4));
+    assert.equal(buttonIn($("pop"), "劃重點").disabled, true);
+  });
+});
+
+describe("a press that is not quite still, and what a drag leaves behind", () => {
+  const PLACE = { button: 0, clientX: 100, clientY: 50, detail: 1 };
+
+  // A press of `node` whose release is `moved` pixels to the right, which selected its character on the way.
+  async function shakyPress(node, moved, more = {}) {
+    const release = { ...PLACE, clientX: PLACE.clientX + moved, ...more };
+    node.dispatchEvent(new FakeEvent("pointerdown", PLACE));
+    node.dispatchEvent(new FakeEvent("mousedown", { ...PLACE, ...more }));
+    browser.selection.select(node, 0, node, node.textContent.length);
+    node.dispatchEvent(new FakeEvent("mouseup", release));
+    node.click();
+    await settle();
+  }
+
+  // A server whose sentence s02 has extra speech in a decision's mark, which is not text of the caption.
+  function withExtraSpeech() {
+    const server = new FakeServer();
+    server.data.trims = [{ id: "t01", start: 3, end: 3.2, time: "0:03.0", label: "腳本外的話", text: "順便說一下", cut: false,
+      suggest_cut: true, decision: true, listen: false, listen_note: null, note: "", number: 1 }];
+    server.data.nav.decisions = ["t01"];
+    server.sentence("s02").tokens.splice(3, 0, { k: "trim", trim: "t01", text: "順便說一下" });
+    return server;
+  }
+  const extra = () => row("s02").querySelector("[data-trim]");
+
+  test("a click that moves 3 pixels is a click: a word plays, and nothing stays selected", async () => {
+    await openPage();
+    await shakyPress(word("s02", 5), 3);
+    assert.equal($("pop").hidden, true);
+    assert.equal($("video").paused, false);
+    assert.ok(Math.abs($("video").currentTime - 3.5) < 0.01);
+    assert.equal(browser.selection.isCollapsed, true);
+  });
+
+  test("a click that moves 3 pixels on a decision's mark opens its card", async () => {
+    await openPage(withExtraSpeech());
+    await shakyPress(extra(), 3);
+    assert.ok(popButtons().some((text) => text.startsWith("保留")));
+  });
+
+  test("a drag over one character, and a double click that does not move, still select", async () => {
+    await openPage();
+    await shakyPress(word("s02", 5), 9);
+    assert.deepEqual(popButtons(), ["劃重點"]);
+    await shakyPress(word("s02", 3), 0, { detail: 2 });
+    assert.deepEqual(popButtons(), ["劃重點"]);
+  });
+
+  test("a drag over nothing to highlight closes the card of the selection before", async () => {
+    const { server } = await openPage(withExtraSpeech());
+    await drag(word("s02", 3), word("s02", 4));
+    assert.deepEqual(popButtons(), ["劃重點"]);
+    await drag(extra(), extra());
+    assert.equal($("pop").hidden, true);
+    await drag(word("s03", 3), word("s03", 4)); // a sentence whose words open the typo card
+    await drag(word("s03", 8), word("s03", 8)); // its full stop
+    assert.equal($("pop").hidden, true);
+    assert.deepEqual(highlightsSent(server), []);
+  });
+
+  test("the transcript does not scroll to the sentence that plays while a drag is on, and does after it", async () => {
+    await openPage();
+    $("video").play();
+    videoAt(1);
+    row("s02").getBoundingClientRect = () => ({ top: 500, bottom: 530, left: 0, right: 0, width: 0, height: 30 });
+    row("s03").getBoundingClientRect = () => ({ top: 700, bottom: 730, left: 0, right: 0, width: 0, height: 30 });
+    pressDown(word("s01", 1));
+    videoAt(3);
+    assert.equal($("script").scrollTop, 0);
+    word("s01", 1).dispatchEvent(new FakeEvent("mouseup", { button: 0 }));
+    videoAt(5.5);
+    assert.ok($("script").scrollTop > 0);
+  });
+});
+
+describe("a press on a highlighted word", () => {
+  test("opens its card: 取消重點 takes off the whole range, 從這裡播放 plays from the word", async () => {
+    const server = new FakeServer();
+    server.sentence("s02").highlights = [[3, 6]];
+    await openPage(server);
+    await tap(word("s02", 4));
+    assert.equal($("video").paused, true);
+    assert.deepEqual(popButtons(), ["取消重點", "從這裡播放"]);
+    await press(buttonIn($("pop"), "從這裡播放"));
+    assert.equal($("pop").hidden, true);
+    assert.equal($("video").paused, false);
+    assert.ok(Math.abs($("video").currentTime - 3.3) < 0.01);
+    await tap(word("s02", 5));
+    await press(buttonIn($("pop"), "取消重點"));
+    assert.deepEqual(highlightsSent(server), [HL("s02", 3, 6, false)]);
+    assert.equal(row("s02").querySelectorAll(".hl").length, 0);
+  });
+
+  test("in a sentence with recognised text it opens the highlight's card, elsewhere in it the typo card", async () => {
+    const server = new FakeServer();
+    server.sentence("s03").highlights = [[4, 6]];
+    await openPage(server);
+    await tap(word("s03", 4));
+    assert.deepEqual(popButtons(), ["取消重點", "從這裡播放"]);
+    await tap(word("s03", 0));
+    assert.ok(popButtons().includes("改字幕"));
+  });
+
+  test("in a candidate's mark it opens the candidate's card, and the word is still yellow", async () => {
+    const server = new FakeServer();
+    server.data.trims = [{ id: "t01", start: 3.3, end: 3.5, time: "0:03.3", label: "重複", text: "亮", cut: false, suggest_cut: true,
+      decision: false, listen: false, listen_note: null, note: "", number: null }];
+    server.sentence("s02").tokens[4].trim = "t01";
+    server.sentence("s02").highlights = [[3, 6]];
+    await openPage(server);
+    assert.equal(word("s02", 4).classList.contains("hl"), true);
+    await tap(word("s02", 4));
+    assert.ok(popButtons().includes("保留"));
+  });
+});
+
+describe("a change that takes a highlight off says so", () => {
+  for (const [dropped, shown] of [[["兩小時"], "「兩小時」的重點拿掉了"], [["兩小時", "調低"], "「兩小時」、「調低」的重點拿掉了"]]) {
+    test(`已改字幕　復原 that loses ${dropped.length} says ${shown}`, async () => {
+      const server = new FakeServer();
+      changesCaption("s02", "第一是多撐兩小時。")(server);
+      server.change = (body) => [200, { ...server.applyChange(body.change)[1], dropped }];
+      await openPage(server);
+      await press(buttonIn(row("s02"), "已改字幕　復原"));
+      assert.equal(notice().textContent, shown);
+      assert.equal(notice().hidden, false);
+      assert.equal(notice().classList.contains("error"), false);
+    });
+  }
+
+  test("one that loses none says nothing", async () => {
+    const server = new FakeServer();
+    changesCaption("s02", "第一是多撐兩小時。")(server);
+    await openPage(server);
+    await press(buttonIn(row("s02"), "已改字幕　復原"));
+    assert.deepEqual(noticesSince(0), []);
+  });
+});
+
+// The gap before each of the caption pieces `nodes`, in pixels of the reel: a margin in em of the piece's own size.
+function gapsInPixels(nodes) {
+  return nodes.map((node) => parseFloat(node.style.marginLeft || "0") * parseFloat(node.style.fontSize || "1") * STYLE.size_px)
+    .map((px) => Math.round(px * 100) / 100);
+}
+
+describe("highlighted words in the caption over the video", () => {
+  const PIECES = [{ text: "多撐", t: 0, big: false }, { text: "兩小時", t: 1, big: true, gap: true }];
+
+  async function open(mode) {
+    const server = new FakeServer();
+    Object.assign(server.data, { mode, captions: [
+      { start: 0, end: 2, pieces: PIECES }, { start: 2, end: 4, pieces: [{ text: "省電", t: 2, big: false }] }] });
+    await openPage(server);
+    $("player").clientWidth = 540; // half the canvas
+    videoAt(9); // no caption: the next one is drawn at this width (a browser would tell the ResizeObserver)
+    return server;
+  }
+  const pieces = () => $("caption").children;
+  const top = () => Number.parseFloat($("caption").style.top);
+
+  test("line mode: bigger and in the highlight colour, and the line higher only while it shows", async () => {
+    await open("line");
+    videoAt(0.5);
+    assert.deepEqual(pieces().map((node) => node.style.color), ["#FFFFFF", "#FFD400"]);
+    assert.equal(pieces()[0].style.fontSize ?? "", "");
+    assert.equal(pieces()[1].style.fontSize, "1.5em");
+    assert.ok(Math.abs(top() - (1158 - 32.48) / 2) < 1e-6);
+    assert.equal($("caption").style.fontSize, "28px");
+    assert.deepEqual(gapsInPixels(pieces()), [0, 12]);
+    videoAt(2.5);
+    assert.equal(top(), 579);
+    videoAt(0.5);
+    assert.ok(Math.abs(top() - (1158 - 32.48) / 2) < 1e-6);
+  });
+
+  test("word mode: bigger from the start, in the highlight colour once spoken", async () => {
+    await open("word");
+    videoAt(0.5);
+    assert.deepEqual(pieces().map((node) => node.style.color), ["#FFD400", "#FFFFFF"]);
+    assert.equal(pieces()[1].style.fontSize, "1.5em");
+    videoAt(1.5);
+    assert.deepEqual(pieces().map((node) => node.style.color), ["#FFD400", "#FFD400"]);
+  });
+
+  test("the caption editor shows its lines with the highlights, over the video too, and names the ones that go", async () => {
+    const server = await open("line");
+    server.lines = () => ({ dropped: ["兩小時", "調低"], lines: [[
+      { text: "第一是把", big: false }, { text: "亮度", big: true, gap: true }, { text: "調", big: false, gap: true }]] });
+    await openEditorFromMenu("s02");
+    const line = editorNode().querySelector(".lines").children[0];
+    assert.equal(line.textContent, "第一是把亮度調");
+    assert.deepEqual(line.children.map((node) => node.style.fontSize ?? ""), ["", "1.5em", ""]);
+    assert.deepEqual(gapsInPixels(line.children), [0, 12, 12]);
+    assert.ok(editorNode().textContent.includes("存了之後，「兩小時」、「調低」的重點會拿掉"));
+    videoAt(3);
+    assert.deepEqual(pieces().map((node) => [node.textContent, node.style.color]), [["第一是把", "#FFFFFF"], ["亮度", "#FFD400"],
+      ["調", "#FFFFFF"]]);
+    server.lines = () => ({ lines: [[{ text: "第一", big: false }]], dropped: [] });
+    type(field(), "第一");
+    await browser.clock.advance(300);
+    assert.equal(editorNode().textContent.includes("的重點會拿掉"), false);
+  });
+});
+
+// ---- the voice settings -----------------------------------------------------------------------------------------
+
+const card = () => $("sound-card");
+const cardState = () => card().querySelector(".sound-state").textContent;
+const optionOf = (label, name) => {
+  const group = card().querySelectorAll("[role=group]").find((node) => node.getAttribute("aria-label") === label);
+  return buttonIn(group, name);
+};
+const pressed = (node) => node.getAttribute("aria-pressed") === "true";
+const isOff = (node) => node.getAttribute("aria-disabled") === "true"; // it keeps the focus, which disabled would not
+const openCard = () => press($("sound"));
+// The server has made the sound the edit asks for.
+const soundMade = (server) => {
+  server.sound = { ...server.sound, ready: true };
+};
+
+describe("the video plays the treated sound", () => {
+  test("the page opens on it, with the card closed", async () => {
+    await openPage();
+    assert.deepEqual($("video").sources, [urlOf("a")]);
+    assert.equal(card().hidden, true);
+    assert.deepEqual(noticesSince(0), []);
+  });
+
+  test("when it could not be made, the page opens on the original sound and says so once", async () => {
+    const server = new FakeServer();
+    server.sound = soundOf("a", "failed");
+    await openPage(server);
+    await poll();
+    assert.deepEqual($("video").sources, [ORIGINAL_URL]);
+    assert.deepEqual(noticesSince(0), [ORIGINAL_FAILED_TEXT]);
+    assertShowsError(ORIGINAL_FAILED_TEXT);
+  });
+
+  test("when it is still being made, the original sound plays until it is there", async () => {
+    const server = new FakeServer();
+    server.sound = soundOf("a", "pending");
+    await openPage(server);
+    assert.deepEqual($("video").sources, [ORIGINAL_URL]);
+    soundMade(server);
+    await browser.clock.advance(1000);
+    assert.deepEqual($("video").sources, [ORIGINAL_URL, urlOf("a")]);
+  });
+
+  test("a server that names no sound leaves the one that plays", async () => {
+    const { server } = await openPage();
+    server.sound = null;
+    await poll();
+    assert.deepEqual($("video").sources, [urlOf("a")]);
+    await press($("approve"));
+    assert.equal($("confirm-go").disabled, false);
+  });
+
+  test("a sound that does not load gives way to the one before it, and counts as not heard", async () => {
+    const { server } = await openPage();
+    const video = $("video");
+    video.currentTime = 4;
+    server.claude((s) => { s.sound = soundOf("b"); });
+    video.holding = true;
+    await poll();
+    assert.equal(video.src, urlOf("b"));
+    video.failLoad();
+    assert.equal(video.src, urlOf("a"));
+    video.finishLoad();
+    assert.equal(video.currentTime, 4);
+    await poll();
+    assert.deepEqual(video.sources, [urlOf("a"), urlOf("b"), urlOf("a")]); // it is not tried again
+    await press($("approve"));
+    assert.equal($("confirm-unheard").hidden, false);
+    assert.equal($("confirm-go").disabled, false);
+  });
+});
+
+describe("the voice card", () => {
+  test("聲音 opens it: each item is a labelled group of options with the one in use pressed, and its hint", async () => {
+    const { server } = await openPage();
+    await openCard();
+    assert.equal(card().hidden, false);
+    assert.equal($("sound").getAttribute("aria-expanded"), "true");
+    const groups = card().querySelectorAll("[role=group]");
+    assert.deepEqual(groups.map((group) => group.getAttribute("aria-label")), ["去雜音", "拉近大小聲"]);
+    assert.deepEqual(groups.map((group) => group.querySelectorAll("button").map((node) => node.textContent)),
+      [["關", "輕", "中"], ["關", "中"]]);
+    assert.deepEqual(groups.map((group) => group.querySelectorAll("button").filter(pressed).map((node) => node.textContent)),
+      [["中"], ["中"]]);
+    assert.deepEqual(card().querySelectorAll(".hint").map((node) => node.textContent),
+      ["專業麥克風可以關掉", "小聲的字變清楚，停頓的雜音也會大一點"]);
+    assert.equal(isOff(buttonIn(card(), "回到預設")), true);
+    await press(buttonIn(card(), "回到預設"));
+    assert.deepEqual(server.sent("POST api/change"), []);
+    assert.equal(cardState(), "");
+  });
+
+  test("聲音 again, Escape and a press outside close it; a press on the player does not", async () => {
+    await openPage();
+    await openCard();
+    await openCard();
+    assert.equal(card().hidden, true);
+    assert.equal($("sound").getAttribute("aria-expanded"), "false");
+    await openCard();
+    browser.document.fire(new FakeEvent("keydown", { key: "Escape" }));
+    assert.equal(card().hidden, true);
+    assertSame(focused(), $("sound"), "the focus");
+    await openCard();
+    const left = browser.document.createElement("section"); // the box of the player, which index.html has them in
+    left.className = "left";
+    browser.document.body.append(left);
+    left.append($("player"), $("play"), $("track"), $("sound"), card());
+    for (const inside of [optionOf("去雜音", "輕"), $("player"), $("play"), $("track"), $("sound")]) {
+      inside.dispatchEvent(new FakeEvent("pointerdown"));
+      assert.equal(card().hidden, false, String(inside));
+    }
+    $("sentences").dispatchEvent(new FakeEvent("pointerdown"));
+    assert.equal(card().hidden, true);
+  });
+
+  test("it and the popover close each other", async () => {
+    await openPage();
+    await press(row("s02").querySelector(".more"));
+    await openCard();
+    assert.equal($("pop").hidden, true);
+    assert.equal(card().hidden, false);
+    await press(row("s02").querySelector(".more"));
+    assert.equal($("pop").hidden, false);
+    assert.equal(card().hidden, true);
+  });
+
+  test("an option sends the change; the old sound goes on until the new one is there", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("拉近大小聲", "關"));
+    assert.deepEqual(server.sent("POST api/change"),
+      [{ version: "v1", change: { type: "voice", item: "even", value: "off" } }]);
+    assert.equal(pressed(optionOf("拉近大小聲", "關")), true);
+    assert.equal(pressed(optionOf("拉近大小聲", "中")), false);
+    assert.equal(cardState(), "正在換聲音…");
+    assert.deepEqual($("video").sources, [urlOf("a")]);
+    await browser.clock.advance(1000);
+    assert.equal(cardState(), "正在換聲音…");
+    soundMade(server);
+    await browser.clock.advance(1000); // while a sound is being made, the page asks every second
+    assert.deepEqual($("video").sources, [urlOf("a"), urlOf("b")]);
+    assert.equal(cardState(), "");
+    const asked = server.sent("GET api/state").length;
+    await browser.clock.advance(2000);
+    assert.equal(server.sent("GET api/state").length, asked); // and every three seconds again
+    assert.deepEqual(noticesSince(0), []);
+  });
+
+  test("the option in use sends nothing", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("去雜音", "中"));
+    assert.deepEqual(server.sent("POST api/change"), []);
+  });
+
+  test("options pressed one after another end on the sound of the last", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("拉近大小聲", "關"));
+    await press(optionOf("去雜音", "輕"));
+    await press(optionOf("去雜音", "關"));
+    soundMade(server);
+    await browser.clock.advance(1000);
+    assert.deepEqual($("video").sources, [urlOf("a"), urlOf("d")]);
+    assert.equal(cardState(), "");
+  });
+
+  test("回到預設 takes the settings away, and is off once they are the defaults", async () => {
+    const server = new FakeServer();
+    server.data.voice.value.even = "off";
+    server.data.voice.is_default = false;
+    await openPage(server);
+    await openCard();
+    await press(buttonIn(card(), "回到預設"));
+    assert.deepEqual(server.sent("POST api/change"), [{ version: "v1", change: { type: "voice", reset: true } }]);
+    assert.equal(isOff(buttonIn(card(), "回到預設")), true);
+    assert.equal(pressed(optionOf("拉近大小聲", "中")), true);
+  });
+
+  test("while a change is on its way the options are off, and 聽原音 is not", async () => {
+    const { page, server } = await openPage();
+    await openCard();
+    optionOf("拉近大小聲", "關").click(); // not settled: the answer is still to come
+    assert.equal(page.busy, true);
+    assert.equal(isOff(optionOf("去雜音", "關")), true);
+    optionOf("去雜音", "關").click(); // and a press on one does nothing
+    assert.equal(buttonIn(card(), "聽原音").disabled, false);
+    await settle();
+    assert.equal(isOff(optionOf("去雜音", "關")), false);
+    assert.deepEqual(server.sent("POST api/change").map(({ change }) => change.item), ["even"]);
+  });
+
+  test("the keyboard stays on the option it pressed, and Escape takes it back to 聲音", async () => {
+    await openPage();
+    await openCard();
+    for (const node of [optionOf("拉近大小聲", "關"), buttonIn(card(), "回到預設")]) {
+      node.focus();
+      node.click();
+      assertSame(focused(), node, "the focus while the change is saved");
+      await settle();
+      assertSame(focused(), node, "the focus after it");
+    }
+    browser.document.fire(new FakeEvent("keydown", { key: "Escape" }));
+    assertSame(focused(), $("sound"), "the focus");
+  });
+
+  test("a sound that could not be made says so once, the one before it goes on, and the card keeps the text", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("拉近大小聲", "關"));
+    server.sound = { ...server.sound, failed: true };
+    await browser.clock.advance(1000);
+    await poll();
+    assert.deepEqual($("video").sources, [urlOf("a")]);
+    assert.deepEqual(noticesSince(0), [SOUND_FAILED_TEXT]);
+    assertShowsError(SOUND_FAILED_TEXT);
+    assert.equal(cardState(), SOUND_FAILED_TEXT);
+    assert.equal(pressed(optionOf("拉近大小聲", "關")), true); // the setting is saved all the same
+  });
+
+  test("a sound Claude changed from the chat plays once it is there", async () => {
+    const { server } = await openPage();
+    server.claude((s) => s.setVoice({ even: "off" }));
+    await poll();
+    assert.deepEqual(noticesSince(0), [UPDATED_TEXT]);
+    assert.deepEqual($("video").sources, [urlOf("a")]);
+    soundMade(server);
+    await browser.clock.advance(1000);
+    assert.deepEqual($("video").sources, [urlOf("a"), urlOf("b")]);
+  });
+
+  test("the card closes when the page leaves editing", async () => {
+    const { server } = await openPage();
+    await openCard();
+    server.status = statusOf("approved");
+    await poll();
+    assert.equal(card().hidden, true);
+  });
+});
+
+describe("聽原音", () => {
+  test("plays the original sound, and the treated one again when pressed again; it changes no setting", async () => {
+    const { server } = await openPage();
+    await openCard();
+    const original = buttonIn(card(), "聽原音");
+    assert.equal(pressed(original), false);
+    await press(original);
+    assert.equal(pressed(original), true);
+    await poll();
+    assert.deepEqual($("video").sources, [urlOf("a"), ORIGINAL_URL]);
+    await press(original);
+    assert.equal(pressed(original), false);
+    assert.deepEqual($("video").sources, [urlOf("a"), ORIGINAL_URL, urlOf("a")]);
+    assert.deepEqual(server.sent("POST api/change"), []);
+  });
+
+  for (const [what, name] of [["another option", "關"], ["the option in use", "中"]]) {
+    test(`pressing ${what} turns it off: the user hears what they chose`, async () => {
+      const { server } = await openPage();
+      await openCard();
+      await press(buttonIn(card(), "聽原音"));
+      await press(optionOf("拉近大小聲", name));
+      assert.equal(pressed(buttonIn(card(), "聽原音")), false);
+      if (name === "關") soundMade(server);
+      await browser.clock.advance(1000);
+      assert.equal($("video").src, name === "關" ? urlOf("b") : urlOf("a"));
+    });
+  }
+
+  test("a sound Claude changes meanwhile does not take it away", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(buttonIn(card(), "聽原音"));
+    server.claude((s) => { s.sound = soundOf("b"); });
+    await poll();
+    assert.equal($("video").src, ORIGINAL_URL);
+    assert.equal(cardState(), "");
+    await press(buttonIn(card(), "聽原音"));
+    assert.equal($("video").src, urlOf("b"));
+  });
+});
+
+describe("a change of the sound keeps the place", () => {
+  // The page with the sound "b" loading in place of "a", at 4 s after `before`.
+  async function swapping(before = () => {}) {
+    const { server, page } = await openPage();
+    const video = $("video");
+    video.currentTime = 4;
+    await before(video, page);
+    video.holding = true;
+    server.sound = soundOf("b");
+    await poll();
+    assert.equal(video.src, urlOf("b"));
+    return { server, page, video };
+  }
+
+  test("paused at normal speed it stays paused, at its place", async () => {
+    const { video } = await swapping();
+    video.finishLoad();
+    assert.deepEqual([video.currentTime, video.paused, video.playbackRate], [4, true, 1]);
+    assert.equal($("play").textContent, "▶ 播放");
+  });
+
+  test("playing at 0.5× in a clip it plays on at 0.5×, and stops where the clip ends", async () => {
+    const { page, video } = await swapping(async (node, state) => {
+      await press($("slow"));
+      await press($("play"));
+      state.stopAtReel = 5;
+    });
+    assert.equal($("play").textContent, "❚❚ 暫停");
+    video.finishLoad();
+    assert.deepEqual([video.currentTime, video.paused, video.playbackRate], [4, false, 0.5]);
+    assert.equal(page.stopAtReel, 5);
+    assert.equal($("slow").getAttribute("aria-pressed"), "true");
+    video.currentTime = 5;
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(video.paused, true);
+  });
+
+  test("while it loads, the clock and the playhead stay where they were", async () => {
+    const { video } = await swapping();
+    video.dispatchEvent(new FakeEvent("timeupdate")); // the browser sends one: the new source is at 0
+    assert.equal(video.currentTime, 0);
+    assert.equal($("clock").textContent, "0:04.0 / 0:10.0");
+    assert.equal($("playhead").style.left, "40%");
+  });
+
+  test("a second change while the first loads keeps the place of the first", async () => {
+    const { server, video } = await swapping(() => press($("play")));
+    server.sound = soundOf("c");
+    await poll();
+    assert.equal(video.src, urlOf("c"));
+    video.finishLoad();
+    assert.deepEqual([video.currentTime, video.paused], [4, false]);
+  });
+
+  test("a word, 0.5× and ❚❚ pressed while it loads hold once it is there", async () => {
+    const { video } = await swapping(() => press($("play")));
+    await press(row("s03").querySelector("[data-t]"));
+    await press(row("s02").querySelectorAll("[data-t]")[1]);
+    await press($("slow"));
+    await press($("play"));
+    assert.equal($("play").textContent, "▶ 播放");
+    video.finishLoad();
+    assert.ok(Math.abs(video.currentTime - 2.7) < 0.01, String(video.currentTime));
+    assert.deepEqual([video.paused, video.playbackRate], [true, 0.5]);
+  });
+});
+
+describe("the confirm dialog and the voice", () => {
+  test("it names the settings", async () => {
+    const server = new FakeServer();
+    server.data.voice.text = "拉近大小聲 關、清晰度 多一點";
+    await openPage(server);
+    await press($("approve"));
+    assert.ok($("confirm-body").textContent.includes("聲音：拉近大小聲 關、清晰度 多一點"));
+    assert.equal($("confirm-go").disabled, false);
+    assert.equal($("confirm-wait").hidden, true);
+    assert.equal($("confirm-unheard").hidden, true);
+  });
+
+  test("確定 waits for the sound that is being made, until it plays", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("拉近大小聲", "關"));
+    await press($("approve"));
+    assert.equal($("confirm-go").disabled, true);
+    assert.equal($("confirm-wait").hidden, false);
+    await press($("confirm-go"));
+    assert.deepEqual(server.sent("POST api/approve"), []);
+    $("video").holding = true;
+    soundMade(server);
+    await browser.clock.advance(1000);
+    assert.equal($("confirm-go").disabled, true);
+    $("video").finishLoad();
+    assert.equal($("confirm").open, true);
+    assert.equal($("confirm-go").disabled, false);
+    assert.equal($("confirm-wait").hidden, true);
+    await press($("confirm-go"));
+    assert.deepEqual(server.sent("POST api/approve"), [{ version: "v2" }]);
+  });
+
+  test("a sound that could not be made does not stop 確定, and the dialog says it was not heard", async () => {
+    const { server } = await openPage();
+    await openCard();
+    await press(optionOf("拉近大小聲", "關"));
+    await press($("approve"));
+    assert.equal($("confirm-unheard").hidden, true);
+    server.sound = { ...server.sound, failed: true };
+    await browser.clock.advance(1000);
+    assert.equal($("confirm-go").disabled, false);
+    assert.equal($("confirm-wait").hidden, true);
+    assert.equal($("confirm-unheard").hidden, false);
   });
 });

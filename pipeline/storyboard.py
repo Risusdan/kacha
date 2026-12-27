@@ -3,8 +3,8 @@
 review/gate1/index.html is one light-mode file with no external reference: the thumbnails and the
 clips are embedded as data URIs, so it opens on a phone as it is. From the top it shows the title, the
 project name, a summary (source length, new length, how many pieces are cut, how many cut points the reel
-has and how many of its shots are punched in, how many decisions, how many other places to listen to), the
-warnings, the two lists of review_items (要你決定, then
+has and how many of its shots are punched in, how many scenes show, how many stretches of words are highlighted, the
+voice settings in words, how many decisions, how many other places to listen to), the warnings, the two lists of review_items (要你決定, then
 其他要聽的地方), a table with one row per script sentence and a table with one row per rough-cut
 candidate. No width is fixed: at 640 px wide or less each table row becomes a card and every cell
 shows its column name (its data-label). review/gate1/storyboard.md holds the summary, the warnings,
@@ -29,7 +29,7 @@ The pieces cut are the accepted candidates that are in the reel (review_items.tr
 cuts.extra ranges.
 
 A sentence row is one of three kinds. A kept sentence shows its caption lines (what build_events would
-put on screen, lines joined with " / "), the time it starts in the cut reel, its sem tag and weight, the
+put on screen, lines joined with " / ", the highlighted words bold on yellow, in storyboard.md between **), the time it starts in the cut reel, its sem tag and weight, the
 span in the reel and scale of each shot punched in that starts in it (punch.framings:
 0:02.8 到 0:05.1 放大 1.1 倍; nothing when no such shot starts in it), each scene that starts in it as its card's
 name, its texts and its span in the reel (數字卡：兩小時／一天多撐（0:12.0 到 0:14.5）, joined by 、; nothing when none
@@ -73,12 +73,13 @@ from pathlib import Path
 import soundfile as sf
 
 from pipeline import punch
-from pipeline.captions import LONG_WORD_WARNING, Line, build_events
+from pipeline.captions import LONG_WORD_WARNING, Line, build_events, line_runs
 from pipeline.card_place import placed_scenes
 from pipeline.edit import (
     FPS,
     Segment,
     build_segments,
+    highlight_ranges,
     kept_sentences,
     load_document,
     map_time,
@@ -96,6 +97,7 @@ from pipeline.safe_delete import safe_rmtree
 from pipeline.scene_render import render_stills, source_inputs, still_paths
 from pipeline.style import font_path, load_style
 from pipeline.trim import FEW_PAUSES_WARNING
+from pipeline.voice_settings import voice_settings, voice_text
 from pipeline.words import caption_inputs
 
 THUMB_W = 270  # width of a thumbnail in pixels; the page shows it 90 px wide (three times for a sharp phone screen)
@@ -179,7 +181,7 @@ class _Sentence:
     id: str
     state: str  # "kept", "removed" (by cuts.extra) or "unspoken"
     text: str  # the sentence as it is written or was recognised
-    lines: list[str] = field(default_factory=list)  # the caption lines of a kept sentence
+    lines: list[Line] = field(default_factory=list)  # the caption lines of a kept sentence
     long_word: bool = False  # a caption line starts or ends inside a long word
     new_time: str = ""  # where a kept sentence starts in the cut reel, m:ss.s
     sem: str = ""
@@ -224,6 +226,8 @@ class _Plan:
     cut_points: int  # where the reel jumps: one less than its shots
     punched: int  # the shots punched in (a scale over 1)
     scenes: int  # the scenes that show
+    highlights: int  # the highlighted stretches of the kept sentences
+    voice: str  # the voice settings in words (voice_settings.voice_text)
     warnings: list[tuple[str, str]]  # (the code as the pipeline spells it, the text the page and storyboard.md show)
     decisions: list[_ListItem]
     listen: list[_ListItem]
@@ -445,7 +449,7 @@ def _sentence_rows(edit: dict, transcript: dict, segments: list[Segment], captio
             continue
         rows.append(_Sentence(
             sid, "kept", sentence["text"],
-            lines=[line.text for line in captions[sid]],
+            lines=captions[sid],
             long_word=any(line.split_word for line in captions[sid]),
             new_time=clock(map_time(sentence["start"], segments)),
             sem=tags[sid]["sem"], weight=tags[sid]["weight"],
@@ -501,6 +505,8 @@ def _plan(p: Project) -> _Plan:
         cut_points=max(0, len(segments) - 1),
         punched=sum(len(found) for found in framed.values()),
         scenes=sum(1 for item in layout if item.gone is None and item.frames > 0),
+        highlights=sum(len(highlight_ranges(edit, sid)) for sid in captions),
+        voice=voice_text(voice_settings(edit)),
         warnings=[(code, _warning_text(code)) for code in codes] + _scene_warnings(layout),
         decisions=_list_items(decisions, transcript, segments, captions, notes),
         listen=_list_items(listen, transcript, segments, captions, notes),
@@ -612,6 +618,7 @@ ol.items .what { font-weight: 600; }
 ol.items .time, ol.items .detail { color: #555; }
 ol.items .now { color: #a85400; font-weight: 600; }
 ol.items .note { margin-top: 4px; padding: 4px 8px; background: #fff6e0; border-radius: 6px; color: #7a4b00; }
+b.hl { background: #ffe45c; }
 .none { color: #555; }
 .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid #e2e2e2; border-radius: 8px; }
 table { border-collapse: collapse; width: 100%; }
@@ -752,10 +759,14 @@ def _list_html(items: list[_ListItem], empty: str) -> str:
     return '<ol class="items">\n' + "\n".join(_item_html(item) for item in items) + "\n</ol>"
 
 
+def _line_html(line: Line) -> str:
+    return "".join(f'<b class="hl">{_esc(text)}</b>' if big else _esc(text) for text, big, _ in line_runs(line))
+
+
 def _sentence_html(s: _Sentence) -> str:
     row_class = "" if s.state == "kept" else f' class="{s.state}"'
     if s.state == "kept":
-        shown = _esc(" / ".join(s.lines)) or DASH
+        shown = " / ".join(_line_html(line) for line in s.lines) or DASH
         meaning = f"{_esc(s.sem)} · {_esc(_WEIGHT_TEXT.get(s.weight, s.weight))}"
     else:
         shown = f"<del>{_esc(s.text)}</del>" if s.state == "removed" else _esc(s.text)
@@ -809,9 +820,10 @@ def _table(css_class: str, headers: tuple[str, ...], rows: list[str]) -> str:
 
 def _figures(plan: _Plan) -> list[tuple[str, str]]:
     """The summary: (label, value) for the source length, the new length, the pieces cut, the cut points and
-    the shots punched in, the scenes, the decisions and the other places to listen to."""
+    the shots punched in, the scenes, the highlights, the voice settings, the decisions and the other places to listen to."""
     return [("原長", clock(plan.source_s)), ("新長", clock(plan.duration_s)), ("剪掉", f"{plan.cuts} 段"),
             ("推近", f"剪接點 {plan.cut_points} 個，放大 {plan.punched} 段"), ("動畫", f"{plan.scenes} 段"),
+            ("重點字", f"{plan.highlights} 處"), ("聲音", plan.voice),
             ("要你決定", f"{len(plan.decisions)} 項"), ("其他要聽", f"{len(plan.listen)} 處")]
 
 
@@ -882,9 +894,13 @@ def _list_md(items: list[_ListItem], empty: str) -> list[str]:
     return lines
 
 
+def _line_md(line: Line) -> str:
+    return "".join(f"**{text}**" if big else text for text, big, _ in line_runs(line))
+
+
 def _sentence_md(s: _Sentence) -> str:
     if s.state == "kept":
-        shown = " / ".join(_cell(line) for line in s.lines)
+        shown = " / ".join(_cell(_line_md(line)) for line in s.lines)
         meaning = f"{_cell(s.sem)} · {_WEIGHT_TEXT.get(s.weight, s.weight)}"
         marks = []
     elif s.state == "removed":

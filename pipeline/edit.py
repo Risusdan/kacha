@@ -7,10 +7,13 @@ value of the wrong type. An error is one line: a value or key it quotes is shown
 after SHOWN_CHARS characters, and a key that is not a plain word goes into the path as edit['a b']. A
 key an object writes twice is an error too (the parser alone would let the last one win). The keys
 version, style, cuts, sentences and captions are required; notes (a suggestion for a trim or a spoken
-sentence), punch_in and scenes (the animation cards, see pipeline.scenes) are optional; the keys of later
-phases are refused with the phase that brings them.
+sentence), punch_in, scenes (the animation cards, see pipeline.scenes) and voice (the sound of the voice, see
+pipeline.voice_settings) are optional; the keys of later phases are refused with the phase that brings them.
 captions takes the mode and the optional key text: for a spoken sentence, the one line of text, with a
-character that shows, its captions show in place of the sentence's own (see captions.caption_source).
+character that shows, its captions show in place of the sentence's own (see captions.caption_source), and the
+optional key highlights: for a spoken sentence, the words its captions show bigger and in the highlight colour, each
+as {"char": where it starts in the text the captions show, "text": the words}. The two must agree, so that a text
+that changed under a highlight is an error and never a highlight on other words.
 
 A sentence is kept when it was spoken and no cuts.extra range covers it. The reel runs from the first
 kept sentence's cut_in to the last kept sentence's cut_out (trim.json bounds); the accepted trims and
@@ -30,6 +33,7 @@ from pipeline.errors import EditInvalid, PipelineError
 from pipeline.project import FORMAT_VERSIONS, Project, edit_file_hashes, record_edit_checked, refuse_older_document
 from pipeline.style import UnknownStyle, load_style
 from pipeline.trim import FPS
+from pipeline.voice_settings import ITEMS
 
 EDIT_VERSION = 1
 UNCHANGED_EDIT_WARNING = (
@@ -46,7 +50,7 @@ WEIGHTS = ("main", "sub")
 CAPTION_MODES = ("line", "word")
 LINE_BREAK_CHARS = "\n\r\x0b\x0c\x85\u2028\u2029"  # a caption text holds none of these (captions makes them spaces)
 TOP_KEYS = ("version", "style", "cuts", "sentences", "captions")
-OPTIONAL_KEYS = ("notes", "punch_in", "scenes")  # top-level keys an edit may leave out
+OPTIONAL_KEYS = ("notes", "punch_in", "scenes", "voice")  # top-level keys an edit may leave out
 NOTE_PREFIX = "建議"  # a note starts with this, then says what the director suggests
 NOTE_REASON = "。因為"  # and a note contains this, which opens the reason
 FUTURE_KEYS = {"broll": 2, "sfx": 3, "music": 3}  # key -> phase that adds it
@@ -275,7 +279,7 @@ def validate_edit(edit: dict, transcript: dict, trims: dict) -> list[str]:
     """Every problem of `edit` against the transcript and the trims, as "<JSON path>: <problem>". An
     empty list means the edit may go on to the render. Checks the phase-1 keys, rule 1 (every trim
     decided once, extra ranges, the sentence list, the value sets) and rule 7 (the sem tags), and the
-    caption texts, the notes, punch_in and scenes (scenes.check_scenes) when there are any."""
+    caption texts, the highlights, the notes, punch_in, scenes (scenes.check_scenes) and voice when there are any."""
     if not isinstance(edit, dict):
         return [f"edit: must be an object, got {_describe(edit)}"]
     errors: list[str] = []
@@ -299,11 +303,14 @@ def validate_edit(edit: dict, transcript: dict, trims: dict) -> list[str]:
     if "sentences" in edit:
         _check_sentences(edit["sentences"], table, ranges, kept, errors)
     if "captions" in edit and _is_object(edit["captions"], "captions", errors):
-        _check_keys(edit["captions"], "captions", ("mode",), errors, optional=("text",))
+        _check_keys(edit["captions"], "captions", ("mode",), errors, optional=("text", "highlights"))
         if "mode" in edit["captions"]:
             _check_choice(edit["captions"]["mode"], "captions.mode", CAPTION_MODES, errors)
         if "text" in edit["captions"] and _is_object(edit["captions"]["text"], "captions.text", errors):
             _check_caption_text(edit["captions"]["text"], transcript, table, errors)
+        if "highlights" in edit["captions"] and _is_object(edit["captions"]["highlights"], "captions.highlights",
+                                                           errors):
+            _check_highlights(edit["captions"], transcript, table, errors)
     if "notes" in edit and _is_object(edit["notes"], "notes", errors):
         _check_notes(edit["notes"], table, trims, errors)
     punch_in = "punch_in" in edit and _is_object(edit["punch_in"], "punch_in", errors)
@@ -313,6 +320,8 @@ def validate_edit(edit: dict, transcript: dict, trims: dict) -> list[str]:
         from pipeline.scenes import check_scenes  # scenes imports this module
 
         check_scenes(edit["scenes"], transcript, errors, style)
+    if "voice" in edit and _is_object(edit["voice"], "voice", errors):
+        _check_voice(edit["voice"], errors)
     bounds_ok = _check_cut_points(transcript, trims, errors)
     _check_something_is_left(edit, transcript, trims, kept, bounds_ok, errors)
     return errors
@@ -364,6 +373,14 @@ def _check_notes(notes: dict, table: Table, trims: dict, errors: list[str]) -> N
             errors.append(f"{path}: must start with {NOTE_PREFIX} and contain {NOTE_REASON}")
 
 
+def _check_voice(voice: dict, errors: list[str]) -> None:
+    """Every key an item of voice_settings, every value one of its options; none is required."""
+    _check_keys(voice, "voice", (), errors, optional=tuple(item.key for item in ITEMS))
+    for item in ITEMS:
+        if item.key in voice:
+            _check_choice(voice[item.key], f"voice.{item.key}", tuple(value for value, _ in item.options), errors)
+
+
 def _check_caption_text(texts: dict, transcript: dict, table: Table, errors: list[str]) -> None:
     """Each caption text belongs to a spoken sentence (a removed one may keep its text) and is a string that
     holds something besides whitespace, no line break, and a character that shows: one of its characters
@@ -383,6 +400,56 @@ def _check_caption_text(texts: dict, transcript: dict, table: Table, errors: lis
             errors.append(f"{path}: must be one line")
         elif not remap_units(sentences[key]["text"], sentences[key]["units"], text):
             errors.append(f"{path}: must have a character to show")
+
+
+def _check_highlights(captions: dict, transcript: dict, table: Table, errors: list[str]) -> None:
+    """Each entry of captions.highlights belongs to a spoken sentence (a removed one may keep its highlights) and
+    lists at least one highlight. They are checked against the text the sentence's captions show; a sentence whose
+    captions.text is malformed is left out (_check_caption_text says what is wrong with it)."""
+    own = {sentence["id"]: sentence["text"] for sentence in transcript["sentences"]}
+    texts = captions["text"] if isinstance(captions.get("text"), dict) else {}
+    for key, items in captions["highlights"].items():
+        path = _join("captions.highlights", str(key))
+        if not (key in table and table[key][1]):
+            errors.append(f"{path}: not a spoken sentence")
+        elif _is_array(items, path, "highlights", errors):
+            if not items:
+                errors.append(f"{path}: must not be empty")
+            text = texts.get(key, own[key])
+            if isinstance(text, str):
+                _check_highlight_items(items, path, text, errors)
+
+
+def _check_highlight_items(items: list, path: str, text: str, errors: list[str]) -> None:
+    """Each item is {"char": a whole number, "text": what `text` has there, with a character that shows}, and starts
+    at or after the end of the one before it."""
+    from pipeline.captions import shown_chars  # captions imports this module
+
+    shown = shown_chars(text)
+    end = 0
+    for index, item in enumerate(items):
+        where = f"{path}[{index}]"
+        if not _is_object(item, where, errors):
+            continue
+        known = len(errors)
+        _check_keys(item, where, ("char", "text"), errors)
+        char, words = item.get("char"), item.get("text")
+        if "char" in item and (type(char) is not int or char < 0):
+            errors.append(f"{where}.char: must be a whole number from 0, got {_show(char)}")
+        if "text" in item and not isinstance(words, str):
+            errors.append(f"{where}.text: must be a string, got {_describe(words)}")
+        elif words == "":
+            errors.append(f"{where}.text: must not be empty")
+        if len(errors) > known:
+            continue
+        stop = char + len(words)
+        if text[char:stop] != words:
+            errors.append(f"{where}: the caption has {_show(text[char:stop])} at char {char}, not {_show(words)}")
+        elif shown.isdisjoint(range(char, stop)):
+            errors.append(f"{where}.text: must have a character to show")
+        elif index and char < end:
+            errors.append(f"{where}: must come after highlights[{index - 1}] and not overlap it")
+        end = max(end, stop)
 
 
 def _check_style(edit: dict, errors: list[str]) -> dict | None:
@@ -583,6 +650,16 @@ def caption_texts(edit: dict) -> dict[str, str]:
     if not isinstance(texts, dict):
         return {}
     return {sid: text for sid, text in texts.items() if isinstance(text, str)}
+
+
+def highlight_ranges(edit: dict, sid: str) -> list[tuple[int, int]]:
+    """captions.highlights of `edit` for sentence `sid`, each as (from, to) in the text its captions show, in order.
+    Empty when it has none. A malformed item is left out, as caption_texts leaves one out."""
+    captions = edit.get("captions") if isinstance(edit, dict) else None
+    highlights = captions.get("highlights") if isinstance(captions, dict) else None
+    items = highlights.get(sid) if isinstance(highlights, dict) else None
+    return [(item["char"], item["char"] + len(item["text"])) for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict) and type(item.get("char")) is int and isinstance(item.get("text"), str)]
 
 
 def _accepted(edit: dict) -> set[str]:

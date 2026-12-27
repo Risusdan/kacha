@@ -12,6 +12,8 @@
     "bold": true,
     "color": "#FFFFFF",
     "highlight": "#FFD400",
+    "highlight_scale": 1.5,
+    "highlight_gap_px": 12,
     "outline_color": "#000000",
     "outline_px": 4,
     "line_height_px": 90,

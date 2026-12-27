@@ -39,7 +39,7 @@ from pipeline.cli import main
 from pipeline.edit import build_segments, map_time, total_duration, validate_project
 from pipeline.errors import PipelineError
 from pipeline.media import ffprobe_bin, run_ffmpeg
-from pipeline.project import file_sha256, load_state, save_state
+from pipeline.project import approve_gate, file_sha256, load_state, save_state
 from pipeline.review_items import review_items
 from pipeline.storyboard import build_storyboard
 from pipeline.textnorm import split_units
@@ -523,6 +523,95 @@ def test_caption_lines_are_joined_with_a_slash(tmp_path):
     assert " / " in shown and shown.count(" / ") == 1
 
 
+# ---- highlighted words --------------------------------------------------------------------------
+
+
+HIGHLIGHT_SCRIPT = "把亮度<調低>多撐兩小時。第二句很|重要。"
+
+
+def highlighted_project(tmp_path, highlights: dict | None):
+    p = edited_project_from_script(tmp_path, HIGHLIGHT_SCRIPT)
+    if highlights is not None:
+        edit = read_json(p, "edit.json")
+        edit["captions"]["highlights"] = highlights
+        write_json(p, "edit.json", edit)
+    return p
+
+
+def caption_cells(p) -> tuple[list[str], list[str], str, str]:
+    """The 字幕 cells of the two sentences as the page's HTML and as storyboard.md has them, and both files."""
+    result = validated_storyboard(p)
+    html, md = (Path(result[name]).read_text(encoding="utf-8") for name in ("html", "md"))
+    shown = [re.search(r'data-label="字幕">(.*?)</td>', sentence_row(html, sid), re.S).group(1) for sid in ("s01", "s02")]
+    return shown, [cells(table_rows(md, sid)[0])[2].strip() for sid in ("s01", "s02")], html, md
+
+
+def test_highlighted_words_are_marked_in_the_caption_cells_and_counted(tmp_path):
+    p = highlighted_project(tmp_path, {"s01": [{"char": 9, "text": "兩小時"}],
+                                       "s02": [{"char": 3, "text": "很|重"}]})
+    shown, in_md, html, md = caption_cells(p)
+    assert shown == ['把亮度&lt;調低&gt;多撐<b class="hl">兩小時</b>', '第二句<b class="hl">很|重</b>要']
+    assert in_md == ["把亮度<調低>多撐**兩小時**", "第二句**很\\|重**要"]
+    assert "<dt>重點字</dt><dd>2 處</dd>" in html and "- 重點字：2 處" in md
+    assert re.search(r"^b\.hl \{", html, re.MULTILINE)
+
+
+def test_without_highlights_the_caption_cells_are_as_before_and_the_summary_counts_none(tmp_path):
+    shown, in_md, html, md = caption_cells(highlighted_project(tmp_path, None))
+    assert shown == ["把亮度&lt;調低&gt;多撐兩小時", "第二句很|重要"]
+    assert in_md == ["把亮度<調低>多撐兩小時", "第二句很\\|重要"]
+    assert "<dt>重點字</dt><dd>0 處</dd>" in html and "- 重點字：0 處" in md
+
+
+@pytest.mark.parametrize(("voice", "text"), [
+    (None, "預設"),
+    ({"even": "off", "clarity": "more"}, "拉近大小聲 關、清晰度 多一點"),
+], ids=["default", "changed"])
+def test_the_summary_names_the_voice_settings(tmp_path, voice, text):
+    p = edited_project_from_script(tmp_path, "把亮度調低。")
+    if voice is not None:
+        write_json(p, "edit.json", read_json(p, "edit.json") | {"voice": voice})
+    result = validated_storyboard(p)
+    html, md = (Path(result[name]).read_text(encoding="utf-8") for name in ("html", "md"))
+    assert f"<dt>聲音</dt><dd>{text}</dd>" in html and f"- 聲音：{text}" in md
+
+
+def test_the_spaces_around_a_highlight_stay_in_the_markdown(tmp_path):
+    p = edited_project_from_script(tmp_path, "讀完 20 本 了。")
+    edit = read_json(p, "edit.json")
+    edit["captions"]["highlights"] = {"s01": [{"char": 3, "text": "20 本"}]}
+    write_json(p, "edit.json", edit)
+    md = Path(validated_storyboard(p)["md"]).read_text(encoding="utf-8")
+    assert cells(table_rows(md, "s01")[0])[2].strip() == "讀完 **20 本** 了"
+
+
+def test_the_highlights_of_a_removed_sentence_are_not_counted(tmp_path):
+    p = highlighted_project(tmp_path, {"s01": [{"char": 9, "text": "兩小時"}], "s02": [{"char": 0, "text": "第二"}]})
+    remove_range(p, "s02", "s02")
+    html = page(p)
+    assert "<dt>重點字</dt><dd>1 處</dd>" in html
+    assert '<b class="hl">' not in sentence_row(html, "s02")
+
+
+def test_a_changed_highlight_needs_a_new_storyboard_before_approve(edited_project):
+    p = edited_project
+    text = read_json(p, "transcript.json")["sentences"][0]["text"]
+
+    def highlight(start: int, end: int) -> None:
+        edit = read_json(p, "edit.json")
+        edit["captions"]["highlights"] = {"s01": [{"char": start, "text": text[start:end]}]}
+        write_json(p, "edit.json", edit)
+        validate_project(p)
+
+    highlight(0, 2)
+    build_storyboard(p)
+    highlight(0, 3)
+    with pytest.raises(PipelineError, match="run storyboard first"):
+        approve_gate(p, "gate1")
+    build_storyboard(p)
+    approve_gate(p, "gate1")
+
+
 # ---- escaping ---------------------------------------------------------------------------------
 
 
@@ -895,7 +984,8 @@ def test_result_counts_decisions_and_listen_points(edited_project):
     html = Path(result["html"]).read_text(encoding="utf-8")
     md = Path(result["md"]).read_text(encoding="utf-8")
     assert (result["decisions"], result["listen_points"]) == (1, 3)
-    assert re.findall(r"<dt>(.*?)</dt>", html) == ["原長", "新長", "剪掉", "推近", "動畫", "要你決定", "其他要聽"]
+    assert re.findall(r"<dt>(.*?)</dt>", html) == ["原長", "新長", "剪掉", "推近", "動畫", "重點字", "聲音", "要你決定",
+                                                    "其他要聽"]
     assert "<dt>要你決定</dt><dd>1 項</dd>" in html and "<dt>其他要聽</dt><dd>3 處</dd>" in html
     assert "- 要你決定：1 項" in md and "- 其他要聽：3 處" in md
     assert "請聽" not in html + md

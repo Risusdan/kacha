@@ -17,7 +17,21 @@ import {
   previewLine,
   reelTime,
 } from "./logic.js";
-import { SERVER_ERROR_TEXT, Stopped, button, canChange, el, errorText, hideNotice, notify, page, request, rowOf } from "./shared.js";
+import {
+  SERVER_ERROR_TEXT,
+  Stopped,
+  button,
+  canChange,
+  captionPiece,
+  el,
+  errorText,
+  hideNotice,
+  notify,
+  page,
+  quotedList,
+  request,
+  rowOf,
+} from "./shared.js";
 
 const PREVIEW_MS = 300; // the caption editor asks for the lines this long after the typing stops
 export const UNSAVED_CAPTION_TEXT = "改的字幕還沒存，先按「儲存」或「取消」，再按同意。"; // 同意 while the editor has text to save
@@ -75,6 +89,7 @@ export function openEditor(id) {
     loaded: page.data, // the data the lines were asked with: a later load asks again (placeEditor)
     marks: el("div", { class: "field-marks", "aria-hidden": "true" }),
     linesBox: el("div", { class: "lines" }),
+    dropped: el("div", { class: "note", hidden: true }), // the highlights that saving would take off
   };
   const said = sentence.recognised ? "講了什麼（辨識的結果）" : "原本的字幕（取自腳本）";
   editor.node = el("div", { class: "edit" },
@@ -84,6 +99,7 @@ export function openEditor(id) {
     el("div", { class: "field" }, editor.marks, input),
     el("div", { class: "lbl" }, "會斷成這幾行"),
     editor.linesBox,
+    editor.dropped,
     el("div", { class: "row" },
       button("儲存", { class: "btn primary", data: { change: "" }, disabled: !canChange() }, () => saveEditor(editor)),
       button("取消", {}, closeEditor),
@@ -199,7 +215,8 @@ function onEditorInput(editor) {
   if (!editor.composing) editor.timer = setTimeout(() => askLines(editor), PREVIEW_MS);
 }
 
-// Ask the server for the lines of the field's text, and show them, or why the text would not be saved (the caption
+// Ask the server for the lines of the field's text, each a list of stretches ({ text, big, gap }), and show them with the
+// highlights that saving would take off, or why the text would not be saved (the caption
 // over the video then shows the saved caption). An answer that comes after a later question was asked, or after the
 // editor closed, is dropped: it is for older text.
 async function askLines(editor) {
@@ -207,10 +224,11 @@ async function askLines(editor) {
   editor.seq += 1;
   const seq = editor.seq;
   let lines = null;
+  let dropped = [];
   let refusal = SERVER_ERROR_TEXT;
   try {
     const answer = await request("POST", "api/caption-lines", { sentence: editor.id, text: editor.input.value });
-    if (answer.status === 200 && Array.isArray(answer.body.lines)) lines = answer.body.lines.map(String);
+    if (answer.status === 200 && Array.isArray(answer.body.lines)) ({ lines, dropped } = answer.body);
     else refusal = errorText(answer);
   } catch (error) {
     if (error instanceof Stopped) return; // the banner says so
@@ -218,7 +236,9 @@ async function askLines(editor) {
   if (page.editor !== editor || seq !== editor.seq) return;
   editor.lines = lines;
   editor.linesBox.replaceChildren(...(lines === null ? [el("div", { class: "error" }, refusal)]
-    : lines.map((line) => el("span", {}, line))));
+    : lines.map((line) => el("span", {}, line.map((piece) => captionPiece(piece))))));
+  editor.dropped.textContent = dropped.length === 0 ? "" : `存了之後，${quotedList(dropped)}的重點會拿掉`;
+  editor.dropped.hidden = dropped.length === 0;
   refreshCaption();
 }
 

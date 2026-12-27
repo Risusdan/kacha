@@ -269,10 +269,57 @@ def test_the_caption_style_is_the_style_of_the_edit(tmp_path):
     assert page_data(p)["caption_style"] == {
         "size_px": 56, "color": "#FFFFFF", "highlight": "#FFD400", "outline_color": "#000000", "outline_px": 4,
         "bold": True, "top_px": caption_top_px(style), "canvas_w": 1080, "canvas_h": 1920,
+        "highlight_scale": 1.5, "highlight_rise_px": 32.48, "highlight_gap_px": 12,
     }
 
 
+def test_the_highlights_are_on_the_sentence_and_on_the_pieces_of_its_captions(tmp_path):
+    transcript, trims = transcript_and_trims("今天我們來聊剪輯。第二句話。", "今天我們來聊剪輯第二句話")
+    edit = default_edit(transcript, trims)
+    edit["captions"] |= {"text": {"s01": "來聊剪輯"}, "highlights": {"s01": [{"char": 2, "text": "剪輯"}]}}
+    data = page_data(project_for(tmp_path, transcript, trims, edit))
+    assert [sentence["highlights"] for sentence in data["sentences"]] == [[[2, 4]], []]
+    shown = [[(piece["text"], piece["big"], piece["gap"]) for piece in caption["pieces"]] for caption in data["captions"]]
+    assert shown == [
+        [("來", False, False), ("聊", False, False), ("剪", True, True), ("輯", True, False)],
+        [("第", False, False), ("二", False, False), ("句", False, False), ("話", False, False)]]
+
+
 # ---- the sentence as tokens -------------------------------------------------------------------
+
+
+def test_the_voice_card_has_its_items_and_the_settings_of_the_edit(tmp_path):
+    p = project_for(tmp_path, *transcript_and_trims("今天我們來聊剪輯。", "今天我們來聊剪輯"))
+    voice = page_data(p)["voice"]
+    assert voice == {
+        "items": [
+            {"key": "denoise", "label": "去雜音", "hint": "專業麥克風可以關掉",
+             "options": [{"value": "off", "label": "關"}, {"value": "light", "label": "輕"},
+                         {"value": "mid", "label": "中"}]},
+            {"key": "even", "label": "拉近大小聲", "hint": "小聲的字變清楚，停頓的雜音也會大一點",
+             "options": [{"value": "off", "label": "關"}, {"value": "mid", "label": "中"}]},
+            {"key": "clarity", "label": "清晰度", "hint": "聽起來悶的時候用，太多會刺耳",
+             "options": [{"value": "off", "label": "原本"}, {"value": "some", "label": "加一點"},
+                         {"value": "more", "label": "多一點"}]},
+            {"key": "loudness", "label": "音量", "hint": "Instagram 可能會自己調整音量，這裡調大不一定有差",
+             "options": [{"value": "standard", "label": "標準"}, {"value": "louder", "label": "更大"}]},
+        ],
+        "value": {"denoise": "mid", "even": "mid", "clarity": "some", "loudness": "standard"},
+        "is_default": True,
+        "text": "預設",
+    }
+
+
+@pytest.mark.parametrize(("given", "is_default", "text"), [
+    ({"even": "off", "clarity": "more"}, False, "拉近大小聲 關、清晰度 多一點"),
+    ({"denoise": "mid"}, True, "預設"),  # written out, but the same as the default
+])
+def test_the_voice_card_shows_what_the_edit_sets(tmp_path, given, is_default, text):
+    transcript, trims = transcript_and_trims("今天我們來聊剪輯。", "今天我們來聊剪輯")
+    p = project_for(tmp_path, transcript, trims, default_edit(transcript, trims) | {"voice": given})
+    voice = page_data(p)["voice"]
+    assert (voice["is_default"], voice["text"]) == (is_default, text)
+    assert voice["value"] == {"denoise": "mid", "even": "mid", "clarity": "some", "loudness": "standard"} | given
 
 
 def test_the_tokens_of_a_sentence_are_its_units_and_the_characters_between_them():

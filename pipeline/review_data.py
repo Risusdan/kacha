@@ -30,7 +30,10 @@ A sentence is "kept" (it is in the reel), "removed" (a cuts.extra range holds it
 "unspoken" (the speaker did not say it). Its caption is the text its captions show: the caption text edit.json's
 captions.text gives it (caption_edited is then true), else its own text (original, the text of transcript.json).
 The transcript shows the caption: text is the caption, and the tokens are those of the caption with the units
-captions.caption_source makes for it, so they keep the times the words were said. recognised is true when the
+captions.caption_source makes for it, so they keep the times the words were said. highlights are the highlighted
+stretches of the caption, each [from, to] in its characters; a piece of a caption is big when it is in one, and the
+line it is in starts caption_style.highlight_rise_px higher; its gap says that caption_style.highlight_gap_px is
+between it and the piece before it. recognised is true when the
 sentence's own text is the recognised one; asr is true for a kept recognised sentence without a caption text of its
 own, whose captions show the recognised text, and nav.asr lists the same sentences. The note of a sentence is
 Claude's, else ASR_NOTE when asr is true.
@@ -39,6 +42,9 @@ An item of nav.listen is about a candidate ({"trim", "start"}: its row has the n
 ({"sentence", "kind", "time", "start", "end", "note"}): a cut point of the reel (kind cut_point, start and end both
 its time) or a sentence that matches the script poorly (low_match, from its start to its end); "time" is where it is
 in the cut reel. Its note is Claude's note for the sentence, else LISTEN_NOTE or LOW_MATCH_NOTE.
+
+voice is what the card 聲音 shows (voice_settings): items, each with its key, its name, the note under it and its
+options; value, the setting of every item, with the defaults filled in; is_default; and text, the settings in words.
 
 cuts is the number of cuts the storyboard counts: the accepted candidates in the reel and the cuts.extra ranges.
 """
@@ -51,11 +57,12 @@ from pipeline import punch
 from pipeline.card_place import placed_scenes
 from pipeline.scene_render import still_paths
 from pipeline.scenes import Placed, scene_label, scene_layout
-from pipeline.captions import build_events, caption_source, caption_top_px
+from pipeline.captions import build_events, caption_source, caption_top_px, highlight_rise_px
 from pipeline.edit import (
     Segment,
     build_segments,
     caption_texts,
+    highlight_ranges,
     kept_sentences,
     load_document,
     map_time,
@@ -77,6 +84,7 @@ from pipeline.review_text import (
 from pipeline.storyboard import clock, removal_notes
 from pipeline.style import font_path, load_style
 from pipeline.trim import pause_lengths
+from pipeline.voice_settings import DEFAULTS, ITEMS, voice_settings, voice_text
 
 NOT_READY_TEXT = "Claude 正在更新剪接設定，請稍候。"
 SPAN_TOLERANCE_S = 0.001  # a unit lies inside a candidate's span when it is no more than this far outside it
@@ -194,6 +202,18 @@ def _still_address(still: Path | None) -> str | None:
     return f"{STILL_ROUTE}{still.name}" if still is not None and still.is_file() else None
 
 
+def _voice(edit: dict) -> dict:
+    """The "voice" of page_data (see the module text)."""
+    settings = voice_settings(edit)
+    return {
+        "items": [{"key": item.key, "label": item.label, "hint": item.hint,
+                   "options": [{"value": value, "label": label} for value, label in item.options]} for item in ITEMS],
+        "value": settings,
+        "is_default": settings == DEFAULTS,
+        "text": voice_text(settings),
+    }
+
+
 def page_data(p: Project) -> dict:
     """The document the review page loads (see the module text). Raises NotReady unless edit.json has passed
     validate on the current files and require_valid accepts it."""
@@ -209,7 +229,8 @@ def page_data(p: Project) -> dict:
     style = load_style(edit["style"])
     caps = style["captions"]
     segments = build_segments(edit, transcript, trims)
-    events = build_events(transcript, edit, segments, font_path(style, "bold" if caps["bold"] else "regular"), style)
+    font = font_path(style, "bold" if caps["bold"] else "regular")
+    events = build_events(transcript, edit, segments, font, style)
     decisions, listen = review_items(edit, transcript, trims, segments)
     inside = trims_in_reel(edit, transcript, trims, segments)
     accepted = set(edit["cuts"]["accept"])
@@ -247,6 +268,7 @@ def page_data(p: Project) -> dict:
             "caption_edited": edited,
             "text": caption,
             "caption": caption,
+            "highlights": [list(found) for found in highlight_ranges(edit, sid)],
             "original": sentence["text"],
             "script": sentence["script_text"],
             "note": notes.get(sid) or (ASR_NOTE if asr else None),
@@ -296,14 +318,18 @@ def page_data(p: Project) -> dict:
                    for item in scene_layout(edit, transcript, trims) if item.gone is None and item.frames > 0],
         "captions": [
             {"start": _seconds(event.start), "end": _seconds(event.end),
-             "pieces": [{"text": piece.text, "t": _seconds(t)} for piece, t in zip(event.line.pieces, event.times)]}
+             "pieces": [{"text": piece.text, "t": _seconds(t), "big": piece.big, "gap": piece.gap}
+                        for piece, t in zip(event.line.pieces, event.times)]}
             for event in events
         ],
         "caption_style": {
             "size_px": caps["size_px"], "color": caps["color"], "highlight": caps["highlight"],
             "outline_color": caps["outline_color"], "outline_px": caps["outline_px"], "bold": caps["bold"],
             "top_px": caption_top_px(style), "canvas_w": style["canvas"]["w"], "canvas_h": style["canvas"]["h"],
+            "highlight_scale": caps["highlight_scale"], "highlight_rise_px": round(highlight_rise_px(style, font), 3),
+            "highlight_gap_px": caps["highlight_gap_px"],
         },
+        "voice": _voice(edit),
         "sentences": sentences,
         "trims": rows,
         "cuts": len(accepted & inside) + len(edit["cuts"].get("extra", [])),

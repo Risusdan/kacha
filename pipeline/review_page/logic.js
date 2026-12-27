@@ -2,8 +2,9 @@
 // plays where, whether a polled version is a change of Claude's, the fields of the page that hold the state of the
 // server (pageState), where a popover goes, what a caption being edited marks, shows and saves, and what the caption
 // editor does with its field: what a reload leaves in it (fieldAfterReload), whether it holds text that closing it
-// would lose (hasUnsavedCaption), and whether it stays when an editor is asked for (keepsOpenEditor). No DOM and no
-// import; review.js and editor.js import them, and tests/js/logic.test.mjs tests them.
+// would lose (hasUnsavedCaption), and whether it stays when an editor is asked for (keepsOpenEditor); and which
+// characters of a caption a selection highlights (snapRange), and which are highlighted. No DOM and no import;
+// review.js and editor.js import them, and tests/js/logic.test.mjs tests them.
 //
 // A segment is [start, end] in source seconds (GET /api/data's "segments": what stays in the reel, in order); a
 // source time is a time of the review video and the transcript, a reel time one of the cut reel. clock and
@@ -292,4 +293,53 @@ export function fieldAfterReload(field, previous, now) {
 // would drop that text). With nothing open, or another sentence's editor with nothing to save, the editor opens.
 export function keepsOpenEditor(open, id) {
   return open !== null && (open.id === id || hasUnsavedCaption(open.text, open.saved, open.original));
+}
+
+// ---- highlights: ranges [from, to] of the characters of a caption text, counted in code points, as the server does ----
+
+const WORD = /[A-Za-z0-9]+(?:[.,:'’-][A-Za-z0-9]+)*/g; // a word or a number, with the marks inside it: 1,500, 9:30, Wi-Fi
+const NOT_AT_AN_END = /^[\s，、；：。,;:.]$/; // a highlight neither starts nor ends with one of these
+
+// The characters `from` to `to` (not included) of the caption `text` as the range a selection of them highlights: with
+// the whole of a word or a number it touches, and without the spaces and separators at its ends; null when nothing
+// is left.
+export function snapRange(text, from, to) {
+  if (from >= to) return null;
+  let [start, end] = [from, to];
+  for (const found of text.matchAll(WORD)) {
+    const first = Array.from(text.slice(0, found.index)).length;
+    const last = first + found[0].length;
+    if (first < to && last > from) {
+      start = Math.min(start, first);
+      end = Math.max(end, last);
+    }
+  }
+  const chars = Array.from(text);
+  while (start < end && NOT_AT_AN_END.test(chars[start])) start += 1;
+  while (start < end && NOT_AT_AN_END.test(chars[end - 1])) end -= 1;
+  return start < end ? [start, end] : null;
+}
+
+// The range of `ranges` that holds the character at `index`, or null.
+export function rangeAt(ranges, index) {
+  return ranges.find(([from, to]) => from <= index && index < to) ?? null;
+}
+
+// Whether every character from `from` to `to` (not included) is in a range.
+export function isHighlighted(ranges, from, to) {
+  for (let index = from; index < to; index += 1) if (rangeAt(ranges, index) === null) return false;
+  return true;
+}
+
+// The text of a token, whose first character is the caption's at `from`, cut where the highlight changes:
+// [{ text, from, big }] in order.
+export function highlightRuns(text, from, ranges) {
+  const runs = [];
+  Array.from(text).forEach((char, k) => {
+    const big = rangeAt(ranges, from + k) !== null;
+    const last = runs[runs.length - 1];
+    if (last && last.big === big) last.text += char;
+    else runs.push({ text: char, from: from + k, big });
+  });
+  return runs;
 }

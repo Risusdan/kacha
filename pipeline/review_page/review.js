@@ -1,13 +1,13 @@
 // The review page: the views, the player and the requests to the review server (pipeline/review_server.py), and the
-// start of it all. The script is four modules, which index.html does not load one by one: this one imports the
+// start of it all. The script is five modules, which index.html does not load one by one: this one imports the
 // others, and a module that is imported never imports this one. logic.js holds the pure functions (times on the
-// source and on the reel, the caption on screen), shared.js the page's state, the requests and the notice, and
-// editor.js the caption editor. Only this module binds the page to the DOM and starts it (start, the last thing it
+// source and on the reel, the caption on screen), shared.js the page's state, the requests and the notice, editor.js the
+// caption editor, and sound.js the voice settings and which sound the video plays. Only this module binds the page to the DOM and starts it (start, the last thing it
 // does), so the others can be imported with no page.
 //
 // The page loads GET api/data (review_data.page_data: segments and the transcript in source seconds, captions on the
 // reel, and the state with its step, error text and outputs, which the first view shows) and asks GET api/state
-// every POLL_MS. It plays the review video, which is the whole source, and skips what the edit cuts: on every frame
+// every POLL_MS (every SOUND_POLL_MS while a sound is being made). It plays the review video, which is the whole source, and skips what the edit cuts: on every frame
 // (requestVideoFrameCallback, on the time of the frame on screen, a frame ahead) and on every timeupdate it asks
 // skipTarget where to go, and scales the video as the render frames the shot that plays (shotTransform: the punch-in;
 // the captions are drawn over it unscaled). Every change goes to POST api/change with the version of the edit the page shows; the page
@@ -15,7 +15,8 @@
 // again with a notice: pollVersion decides. While a change or the approval is on its way, the buttons that change
 // something are disabled and no poll goes out. Once the state is working, approved or done, the page shows that
 // state and offers no change. The caption editor (editor.js) changes a sentence's caption text: it asks POST
-// api/caption-lines for the lines as the user types and saves through sendChange, below.
+// api/caption-lines for the lines as the user types and saves through sendChange, below. A drag over words of one
+// sentence offers to highlight them (onMouseUp).
 //
 // Everything the page shows is Chinese and comes either from the page's modules or from the server's data and
 // answers; ids travel only in data attributes and in the bodies of requests. URLs are relative: the server answers
@@ -24,6 +25,8 @@
 import {
   captionAt,
   clock,
+  highlightRuns,
+  isHighlighted,
   leadIn,
   litPieces,
   nearestUnit,
@@ -31,12 +34,14 @@ import {
   placePopover,
   playerClock,
   pollVersion,
+  rangeAt,
   reelTime,
   sceneAt,
   seekPoint,
   sentenceAt,
   shotTransform,
   skipTarget,
+  snapRange,
   sourceTime,
 } from "./logic.js";
 import {
@@ -46,12 +51,14 @@ import {
   Stopped,
   button,
   canChange,
+  captionPiece,
   editable,
   el,
   errorText,
   notify,
   onServerGone,
   page,
+  quotedList,
   request,
   rowOf,
 } from "./shared.js";
@@ -66,12 +73,33 @@ import {
   placeEditor,
   unsavedText,
 } from "./editor.js";
+import {
+  applySound,
+  closeSoundCard,
+  connectSound,
+  failSwap,
+  finishSwap,
+  isPaused,
+  pauseVideo,
+  playVideo,
+  renderSound,
+  seekVideo,
+  setVideoRate,
+  soundPending,
+  soundUnheard,
+  toggleSoundCard,
+  videoRate,
+  videoTime,
+} from "./sound.js";
 
 const POLL_MS = 3000;
+const SOUND_POLL_MS = 1000; // while the server makes a sound: the user waits to hear it
 const FRAME_S = 1 / 30; // the lookahead of the skip on a frame: one frame of the review video
 const LEAD_S = 1; // going to an item leaves the video this many reel seconds before it
 const AROUND_S = 1; // ▶ 播這一段前後 plays this many reel seconds before and after the item
 const SLOW_RATE = 0.5;
+const HIGHLIGHT_CARDS = ["selection", "highlight", "sentences"]; // the popovers of highlighting (see renderPop)
+const CLICK_PX = 5; // a press that moves less than this is a click, whatever it selected on the way
 const SEEN_KEY = "review-seen:"; // + the project: the items opened in this tab (sessionStorage)
 
 // The texts of review_server.py, word for word (SERVER_ERROR_TEXT is in shared.js): the page shows them itself when
@@ -79,6 +107,7 @@ const SEEN_KEY = "review-seen:"; // + the project: the items opened in this tab 
 const DENIED_TEXT = "審閱頁的程式已經停了，請回對話請 Claude 重新打開。";
 const UPDATED_TEXT = "Claude 改了剪接設定，頁面已更新。";
 const SUGGESTED = "（建議）";
+const ONE_SENTENCE_TEXT = "一次劃一句，請只選同一句裡的字"; // a selection over more than one sentence
 const PLAY_TEXT = "▶ 播放";
 const PAUSE_TEXT = "❚❚ 暫停";
 const STEPS = ["storyboard", "approve", "render"]; // the steps of the approval job, in order
@@ -135,6 +164,8 @@ async function loadData() {
   page.trims = new Map(page.data.trims.map((trim) => [trim.id, trim]));
   page.sentences = new Map(page.data.sentences.map((sentence) => [sentence.id, sentence]));
   if (!page.seenLoaded) loadSeen();
+  if (page.pop !== null && HIGHLIGHT_CARDS.includes(page.pop.kind)) closePop(); // its places are of the old data
+  applySound(page.data.sound);
   renderData();
   renderBanner();
   renderView();
@@ -178,14 +209,19 @@ function renderBanner() {
 
 // ---- the views --------------------------------------------------------------------------------
 
-// The buttons that change something (data-change, the 同意 button and the confirm dialog's) follow canChange.
+// The buttons that change something (data-change, the 同意 button, the voice card's and the confirm dialog's) follow
+// canChange. The confirm dialog also waits for a sound that is on its way: the user approves what they could hear.
 function refreshControls() {
   const off = !canChange();
   for (const node of [...sentencesBox.querySelectorAll("[data-change]"), ...pop.querySelectorAll("[data-change]")]) {
     node.disabled = off;
   }
   $("approve").disabled = off;
-  $("confirm-go").disabled = off;
+  const waits = soundPending();
+  $("confirm-go").disabled = off || waits;
+  $("confirm-wait").hidden = !waits;
+  $("confirm-unheard").hidden = !soundUnheard();
+  renderSound();
 }
 
 function setBusy(on) {
@@ -205,9 +241,10 @@ function renderView() {
   $("done").hidden = page.state !== "done";
   if (!editing) {
     closePop();
+    closeSoundCard();
     dropEditor();
     if (confirmDialog.open) confirmDialog.close();
-    video.pause();
+    pause();
   }
   if (page.state === "working") renderWorking();
   if (page.state === "done") renderDone();
@@ -327,8 +364,13 @@ function showInPanel(node, centre) {
 // ---- the player -------------------------------------------------------------------------------
 
 function play() {
-  const playing = video.play();
-  if (playing) playing.catch(() => {});
+  playVideo();
+  renderPlay();
+}
+
+function pause() {
+  pauseVideo();
+  renderPlay();
 }
 
 // Put the video at source time `t`, moved into the reel when `t` is in a cut or past its end, and never on a
@@ -336,12 +378,12 @@ function play() {
 function seekTo(t) {
   const segments = page.data.segments;
   if (segments.length === 0) return;
-  video.currentTime = seekPoint(t, segments);
+  seekVideo(seekPoint(t, segments));
 }
 
 function holdAt(t) {
   page.stopAtReel = null;
-  video.pause();
+  pause();
   seekTo(t);
 }
 
@@ -361,33 +403,39 @@ function playSpan(start, end, pad) {
 
 function togglePlay() {
   if (!page.data || page.data.segments.length === 0) return;
-  if (!video.paused) {
-    video.pause();
+  if (!isPaused()) {
+    pause();
     return;
   }
   page.stopAtReel = null;
   // at the end of the reel (the frame skip pauses on its last frame), play from the start
   const segments = page.data.segments;
-  if (skipTarget(video.currentTime, segments, FRAME_S) === -1) video.currentTime = seekPoint(segments[0][0], segments);
+  if (skipTarget(videoTime(), segments, FRAME_S) === -1) seekVideo(seekPoint(segments[0][0], segments));
   play();
 }
 
 function toggleSlow() {
-  const slow = video.playbackRate !== SLOW_RATE;
-  video.playbackRate = slow ? SLOW_RATE : 1;
+  const slow = videoRate() !== SLOW_RATE;
+  setVideoRate(slow ? SLOW_RATE : 1);
   $("slow").classList.toggle("on", slow);
   $("slow").setAttribute("aria-pressed", String(slow));
 }
 
 function renderPlay() {
-  $("play").textContent = video.paused ? PLAY_TEXT : PAUSE_TEXT;
+  $("play").textContent = isPaused() ? PLAY_TEXT : PAUSE_TEXT;
 }
 
 // Every frame (and every timeupdate, and after a seek): skip what is cut, stop at the end of the reel or of a clip,
 // and show the clock, the playhead, the caption and the sentence that plays. `t` is the source time the skip
-// decides on, `ahead` its lookahead (see skipTarget): on a frame, the time of the frame on screen and one frame.
-function tick(t = video.currentTime, ahead = 0) {
+// decides on, `ahead` its lookahead (see skipTarget): on a frame, the time of the frame on screen and one frame. While
+// the video loads another sound it is at 0, not at a time of the reel: the page then shows the place it goes back to.
+function tick(t = videoTime(), ahead = 0) {
   if (!page.data) return;
+  if (page.swap) {
+    showFraming(videoTime());
+    showTime();
+    return;
+  }
   const segments = page.data.segments;
   const target = skipTarget(t, segments, ahead);
   if (target === -1) {
@@ -423,12 +471,20 @@ function watchFrames() {
     };
     video.requestVideoFrameCallback(onFrame);
   }
-  for (const name of ["timeupdate", "seeked", "loadedmetadata"]) video.addEventListener(name, () => tick());
+  for (const name of ["timeupdate", "seeked"]) video.addEventListener(name, () => tick());
+  for (const [name, settle] of [["loadedmetadata", finishSwap], ["error", failSwap]]) {
+    video.addEventListener(name, () => {
+      settle();
+      renderPlay();
+      refreshControls();
+      tick();
+    });
+  }
 }
 
 function showTime() {
   const data = page.data;
-  const t = video.currentTime;
+  const t = videoTime();
   const r = reelTime(t, data.segments);
   $("clock").textContent = `${playerClock(t, data.segments, data.duration_s, data.duration_clock)} / ${data.duration_clock}`;
   playhead.style.left = `${Math.min(100, (t / (data.source_s || 1)) * 100)}%`;
@@ -448,11 +504,11 @@ const brokenStills = new Set(); // stills that did not load
 const stillImage = $("scene-still");
 stillImage.addEventListener("load", () => {
   loadedStill = shownStill;
-  showScene(video.currentTime);
+  showScene(videoTime());
 });
 stillImage.addEventListener("error", () => {
   if (shownStill !== null) brokenStills.add(shownStill);
-  showScene(video.currentTime);
+  showScene(videoTime());
 });
 function showScene(t) {
   const scene = sceneAt(t, page.data.scenes);
@@ -470,8 +526,9 @@ function showScene(t) {
   label.hidden = !scene || still !== null;
 }
 
-// The caption on screen at reel time `r`, in word mode with the spoken pieces in the highlight colour; over the
-// time of a sentence in the caption editor, the line of its new text (editorLine).
+// The caption on screen at reel time `r`, its highlighted pieces bigger and in the highlight colour, in word mode with
+// the spoken pieces in that colour (captionPiece); over the time of a sentence in the caption editor, the line of its
+// new text (editorLine).
 function showCaption(r) {
   const data = page.data;
   const line = editorLine(r);
@@ -479,30 +536,31 @@ function showCaption(r) {
   const lit = caption && data.mode === "word" ? litPieces(caption, r) : -1;
   const shown = line ?? caption;
   if (shown === page.shown.caption && lit === page.shown.lit) return;
-  page.shown = { caption: shown, lit };
+  page.shown = { caption: shown, lit, raised: false };
   if (!shown) {
     captionBox.replaceChildren();
     return;
   }
-  const style = data.caption_style;
-  captionBox.replaceChildren(...(line === null ? caption.pieces : [{ text: line }]).map((piece, i) => (
-    el("span", { style: { color: i < lit ? style.highlight : style.color } }, piece.text)
-  )));
+  const pieces = line ?? caption.pieces;
+  captionBox.replaceChildren(...pieces.map((piece, i) => captionPiece(piece, i < lit)));
+  page.shown.raised = pieces.some((piece) => piece.big);
+  sizeCaption();
 }
 
 // Draw the caption again, after what it shows has changed.
 function refreshCaption() {
-  page.shown = { caption: null, lit: -1 };
+  page.shown = { caption: null, lit: -1, raised: false };
   if (page.data) showTime();
 }
 
-// The caption's size, place (its top at top_px, as the render's \pos) and outline, scaled from the canvas of the
-// style to the width of the player.
+// The caption's size, place (its top at top_px, as the render's \pos, and highlight_rise_px higher while a line with
+// highlighted words shows, whose other words then stay where they are) and outline, scaled from the canvas of the style
+// to the width of the player.
 function sizeCaption() {
   if (!page.data) return;
   const style = page.data.caption_style;
   const scale = player.clientWidth / style.canvas_w;
-  captionBox.style.top = `${style.top_px * scale}px`;
+  captionBox.style.top = `${(style.top_px - (page.shown.raised ? style.highlight_rise_px : 0)) * scale}px`;
   captionBox.style.fontSize = `${style.size_px * scale}px`;
   captionBox.style.setProperty("-webkit-text-stroke", `${2 * style.outline_px * scale}px ${style.outline_color}`);
 }
@@ -516,7 +574,8 @@ function showSentence(t) {
   const row = id === null ? null : rowOf(id);
   if (!row) return;
   row.classList.add("now");
-  if (!video.paused && page.pop === null) showInPanel(row, false);
+  // not under a drag, whose end would then be on other words
+  if (!isPaused() && page.pop === null && !pressInScript) showInPanel(row, false);
 }
 
 // ---- the timeline: kept, cut and decision, over the whole source -------------------------------
@@ -590,7 +649,7 @@ function hasTypoCard(sentence) {
 function sentenceRow(sentence, edges) {
   const row = el("p", { class: "sentence", data: { sentence: sentence.id } });
   if (sentence.state === "kept") {
-    const words = tokenNodes(sentence.tokens, edges);
+    const words = tokenNodes(sentence, edges);
     const look = sentence.asr ? "asr" : sentence.caption_edited ? "edited" : null;
     row.append(...[
       el("span", { class: "ts" }, sentence.time),
@@ -615,9 +674,16 @@ function sentenceRow(sentence, edges) {
 
 // The words of a sentence: a unit is a word to click (it plays from there; one underlined for a cut point opens its
 // card), the units a candidate takes and a candidate's own text are its mark, a pause is its label, and a mark of
-// punctuation is text.
-function tokenNodes(tokens, edges) {
+// punctuation is text. What is text of the caption is in spans that say where in it they start (captionNodes); a
+// candidate's own text and a label are not.
+function tokenNodes({ tokens, highlights }, edges) {
   const nodes = [];
+  let at = 0; // the place in the caption of the next token that is text of it, in code points
+  const captionText = (text) => {
+    const from = at;
+    at += Array.from(text).length;
+    return captionNodes(text, from, highlights);
+  };
   let i = 0;
   while (i < tokens.length) {
     const token = tokens[i];
@@ -627,36 +693,43 @@ function tokenNodes(tokens, edges) {
         text += tokens[i].text;
         i += 1;
       }
-      nodes.push(markNode(token.trim, text, false));
+      nodes.push(markNode(token.trim, captionText(text), false));
       continue;
     }
     if (token.k === "trim" || token.k === "pause") nodes.push(markNode(token.trim, token.text, token.k === "pause"));
-    else if (token.k === "unit" && edges.has(i)) nodes.push(edgeNode(token, edges.get(i)));
-    else if (token.k === "unit") nodes.push(el("span", { class: "w", data: { t: token.start === null ? null : String(token.start) } }, token.text));
-    else nodes.push(token.text);
+    else if (token.k === "unit" && edges.has(i)) nodes.push(edgeNode(edges.get(i), captionText(token.text)));
+    else if (token.k === "unit") nodes.push(el("span", { class: "w", data: { t: token.start === null ? null : String(token.start) } }, captionText(token.text)));
+    else nodes.push(captionText(token.text));
     i += 1;
   }
-  return nodes;
+  return nodes.flat();
+}
+
+// `text`, which starts at `from` of its caption, in spans of highlighted (yellow) and other characters. data-from is
+// where a span starts in the caption, in code points; a selection is read from these spans (selectedRanges).
+function captionNodes(text, from, highlights) {
+  return highlightRuns(text, from, highlights).map((run) => (
+    el("span", { class: run.big ? "hl" : null, data: { from: String(run.from) } }, run.text)));
 }
 
 // The text of a removed sentence (its units and the characters between them) with its underlined units.
 function removedNodes(tokens, edges) {
   return tokens.flatMap((token, i) => {
-    if (token.k === "unit") return [edges.has(i) ? edgeNode(token, edges.get(i)) : token.text];
+    if (token.k === "unit") return [edges.has(i) ? edgeNode(edges.get(i), token.text) : token.text];
     return token.k === "char" ? [token.text] : [];
   });
 }
 
 // A unit underlined (dotted) for the cut point at `index` of nav.listen.
-function edgeNode(token, index) {
-  return el("span", { class: "w edge", data: { listen: String(index) }, role: "button", tabindex: 0 }, token.text);
+function edgeNode(index, content) {
+  return el("span", { class: "w edge", data: { listen: String(index) }, role: "button", tabindex: 0 }, content);
 }
 
 // The mark of a candidate: red and struck out when cut, an orange frame and its number when it is a decision, a
 // dotted underline when its cut point needs listening.
-function markNode(id, text, isPause) {
+function markNode(id, content, isPause) {
   const trim = page.trims.get(id);
-  if (!trim) return text;
+  if (!trim) return content;
   const classes = ["mark", trim.cut ? "cut" : "kept"];
   if (isPause) classes.push("pause");
   if (trim.decision) classes.push("ask");
@@ -664,11 +737,129 @@ function markNode(id, text, isPause) {
   const numbered = trim.number !== null && !page.numbered.has(id);
   if (numbered) page.numbered.add(id);
   return el("span", { class: classes.join(" "), data: { trim: id }, role: "button", tabindex: 0 },
-    numbered ? el("span", { class: "num" }, String(trim.number)) : null, text);
+    numbered ? el("span", { class: "num" }, String(trim.number)) : null, content);
+}
+
+// ---- highlighting: a drag over words, or a press on a yellow one -------------------------------
+
+let pressInScript = false; // the mouse button is down since a press on the transcript, not on a button in it
+let pressAt = { x: 0, y: 0 }; // where that press was, in the window
+let clickEndsDrag = false; // the click that comes next is the end of a drag that selected text
+
+// A new press starts with nothing selected: without this, a press on selected text would drag it, and its release would
+// find the old selection. Shift keeps it, to extend it. The card of the old selection goes too: its button would
+// highlight other words than the ones selected now.
+function onMouseDown(event) {
+  clickEndsDrag = false;
+  const target = event.target;
+  pressInScript = !event.button && (target === script || sentencesBox.contains(target))
+    && target.closest("button, .edit") === null;
+  if (!pressInScript) return;
+  pressAt = { x: event.clientX, y: event.clientY };
+  if (page.pop !== null && HIGHLIGHT_CARDS.includes(page.pop.kind)) closePop();
+  if (!event.shiftKey) window.getSelection()?.removeAllRanges();
+}
+
+// The end of a drag that selected words (or of a double click): the card that highlights them, or takes the highlight
+// off when all of them are highlighted; ONE_SENTENCE_TEXT when they are of more than one sentence. The click a browser
+// sends after it does nothing (onTranscriptClick). A hand that shakes can select a character during a click: a single
+// press that moved less than CLICK_PX is that click, and selects nothing.
+function onMouseUp(event) {
+  if (!pressInScript) return;
+  pressInScript = false;
+  const selection = window.getSelection();
+  if (!page.data || selection === null || selection.rangeCount === 0 || selection.isCollapsed) return;
+  const moved = Math.hypot(event.clientX - pressAt.x, event.clientY - pressAt.y);
+  if (event.detail < 2 && !event.shiftKey && moved < CLICK_PX) {
+    selection.removeAllRanges();
+    return;
+  }
+  clickEndsDrag = true;
+  const ranges = selectedRanges(selection.getRangeAt(0));
+  if (ranges.length === 0) return;
+  const { id, from, to } = ranges[ranges.length - 1];
+  openPop({ kind: ranges.length === 1 ? "selection" : "sentences", id, from, to });
+}
+
+// What `range` (of the DOM) selects of the captions in the transcript: { id, from, to } for each sentence with
+// something to highlight in it (snapRange), in order.
+function selectedRanges(range) {
+  const found = new Map();
+  for (const span of sentencesBox.querySelectorAll("[data-from]")) {
+    if (!range.intersectsNode(span)) continue;
+    const text = span.textContent;
+    const start = span.contains(range.startContainer) ? offsetIn(text, range.startContainer, range.startOffset) : 0;
+    const end = span.contains(range.endContainer) ? offsetIn(text, range.endContainer, range.endOffset) : text.length;
+    if (start >= end) continue;
+    const place = (offset) => Number(span.dataset.from) + Array.from(text.slice(0, offset)).length;
+    const id = span.closest(".sentence").dataset.sentence;
+    found.set(id, [found.get(id)?.[0] ?? place(start), place(end)]);
+  }
+  return [...found].flatMap(([id, [from, to]]) => {
+    const snapped = snapRange(page.sentences.get(id).caption, from, to);
+    return snapped === null ? [] : [{ id, from: snapped[0], to: snapped[1] }];
+  });
+}
+
+// An end of a range inside a span that holds only `text`, as an offset in it: the end is in its text node, or it is
+// the span itself, before or after that node.
+function offsetIn(text, container, offset) {
+  if (container.nodeType === 3) return offset;
+  return offset === 0 ? 0 : text.length;
+}
+
+// The span of the transcript that holds character `index` of the caption of sentence `id`.
+function captionSpan(id, index) {
+  const spans = rowOf(id)?.querySelectorAll("[data-from]") ?? [];
+  return [...spans].filter((span) => Number(span.dataset.from) <= index).pop() ?? null;
+}
+
+// A press on the yellow word `span`: the card of the whole highlight it is in.
+function openHighlight(span) {
+  const id = span.closest(".sentence").dataset.sentence;
+  const at = Number(span.dataset.from);
+  const range = rangeAt(page.sentences.get(id).highlights, at);
+  if (range !== null) openPop({ kind: "highlight", id, from: range[0], to: range[1], at });
+}
+
+// The cards of highlighting: of a selection, of a highlight that was pressed (with where to play from: the word that
+// was pressed, or the one before a mark), and the hint for a selection over more than one sentence.
+function highlightCard(spec) {
+  if (spec.kind === "sentences") return [el("div", { class: "hint" }, ONE_SENTENCE_TEXT)];
+  const sentence = page.sentences.get(spec.id);
+  const on = spec.kind === "selection" && !isHighlighted(sentence.highlights, spec.from, spec.to);
+  const act = button(on ? "劃重點" : "取消重點", { class: on ? "btn primary" : "btn", data: { change: "" }, disabled: !canChange() }, () => {
+    closePop();
+    sendChange({ type: "highlight", sentence: spec.id, from: spec.from, to: spec.to, on });
+  });
+  if (spec.kind === "selection") return [el("div", { class: "row" }, act)];
+  const play = button("從這裡播放", {}, () => {
+    closePop();
+    playFrom(wordTime(sentence, spec.at));
+  });
+  return [el("div", { class: "row" }, act, play)];
+}
+
+// When the word at character `index` of the caption of `sentence` was said: the start of the last unit with a time that
+// starts at or before it, else the start of the sentence.
+function wordTime(sentence, index) {
+  let at = 0;
+  let time = sentence.start;
+  for (const token of sentence.tokens) {
+    if (token.k !== "unit" && token.k !== "char") continue;
+    if (at > index) break;
+    if (token.k === "unit" && token.start !== null) time = token.start;
+    at += Array.from(token.text).length;
+  }
+  return time;
 }
 
 function onTranscriptClick(event) {
   const target = event.target;
+  if (clickEndsDrag) {
+    clickEndsDrag = false;
+    return undefined;
+  }
   const restore = target.closest("button[data-restore]");
   if (restore) return sendChange({ type: "restore", sentence: restore.dataset.restore });
   const uncaption = target.closest("button[data-uncaption]");
@@ -683,6 +874,8 @@ function onTranscriptClick(event) {
   if (mark) return openTrim(mark.dataset.trim);
   const edge = target.closest("[data-listen]");
   if (edge) return openListen(page.data.nav.listen[Number(edge.dataset.listen)]);
+  const highlight = target.closest(".hl");
+  if (highlight) return openHighlight(highlight);
   const typo = target.closest("[data-typo]");
   if (typo) return openTypo(typo.dataset.typo);
   const word = target.closest("[data-t]");
@@ -695,6 +888,7 @@ function onTranscriptKey(event) {
   const target = event.target.closest("[role=button]");
   if (!target) return;
   event.preventDefault();
+  clickEndsDrag = false;
   target.click();
 }
 
@@ -723,6 +917,7 @@ function openListen(item) {
 }
 
 function openPop(spec) {
+  closeSoundCard();
   page.pop = spec;
   renderPop();
 }
@@ -750,6 +945,8 @@ function renderPop() {
     }
   } else if (spec.kind === "menu" && page.sentences.get(spec.id)?.state === "kept") {
     built = { kind: "menu", anchor: rowOf(spec.id)?.querySelector(".more"), nodes: menuItems(page.sentences.get(spec.id)) };
+  } else if (HIGHLIGHT_CARDS.includes(spec.kind) && page.sentences.get(spec.id)?.state === "kept") {
+    built = { kind: "small", anchor: captionSpan(spec.id, spec.to - 1), nodes: highlightCard(spec) };
   }
   if (built === null) return closePop();
   pop.className = built.kind ? `pop ${built.kind}` : "pop";
@@ -858,10 +1055,12 @@ function menuItems(sentence) {
   ];
 }
 
-// A press outside the popover, the transcript's marks and the player closes it.
+// A press outside the popover, the transcript's marks and the player closes it; one outside the player closes the
+// voice card, which is in the player's box.
 function onPointerDown(event) {
-  if (page.pop === null) return;
   const target = event.target;
+  if (!target.closest(".left")) closeSoundCard();
+  if (page.pop === null) return;
   if (pop.contains(target) || target.closest(".left, [data-trim], [data-listen], [data-typo], button.more, #nav")) return;
   closePop();
 }
@@ -869,7 +1068,8 @@ function onPointerDown(event) {
 // ---- changes ----------------------------------------------------------------------------------
 
 // Send a change with the version the page shows. Done: the data loads again (with the notice when it is not the
-// version the change made: Claude changed the edit meanwhile). Refused (409, 422, 423 ...): the server's text
+// version the change made: Claude changed the edit meanwhile), and a notice names the highlights a new caption text took
+// off. Refused (409, 422, 423 ...): the server's text
 // shows; on a conflict the data loads again first, and on 423 the page asks the state. True when it was done.
 async function sendChange(change) {
   if (!canChange()) return false;
@@ -883,7 +1083,10 @@ async function sendChange(change) {
       const made = answer.body.version;
       page.ownVersion = made;
       const drops = page.drops;
-      if ((await loadData()) && page.data.version !== made) notifyUnlessDropped(drops, UPDATED_TEXT);
+      const notes = [];
+      if ((await loadData()) && page.data.version !== made) notes.push(UPDATED_TEXT);
+      if (answer.body.dropped) notes.push(`${quotedList(answer.body.dropped)}的重點拿掉了`);
+      if (notes.length > 0) notifyUnlessDropped(drops, notes.join(""));
     } else {
       const drops = page.drops;
       if (answer.status === 409 && answer.body.conflict === true) await loadData();
@@ -895,13 +1098,14 @@ async function sendChange(change) {
   } finally {
     page.changes += 1;
     setBusy(false);
+    if (soundPending()) schedulePoll(); // not only after what is left of POLL_MS
   }
   return done;
 }
 
 // ---- the confirm dialog and the approval -------------------------------------------------------
 
-// The dialog lists the new length and the cuts, every decision whose card was not opened with what it will be,
+// The dialog lists the new length and the cuts, the voice settings, every decision whose card was not opened with what it will be,
 // and every sentence whose captions keep the recognised text. It keeps the version it was built from: the approval
 // is for that version, and a load of another one closes the dialog (loadData). It does not open while the caption
 // editor has text to save (the approval would drop it): the notice says so and the editor shows. An editor with
@@ -920,7 +1124,8 @@ function openConfirm() {
   const data = page.data;
   page.confirmVersion = data.version;
   const body = $("confirm-body");
-  body.replaceChildren(el("p", {}, `新長 ${data.duration_clock}，剪掉 ${data.cuts} 段。`));
+  body.replaceChildren(el("p", {}, `新長 ${data.duration_clock}，剪掉 ${data.cuts} 段。`),
+    el("p", {}, `聲音：${data.voice.text}。`));
   const unseen = data.nav.decisions.filter((id) => !page.seen.has(id)).map((id) => page.trims.get(id)).filter(Boolean);
   if (unseen.length > 0) {
     body.append(
@@ -977,7 +1182,9 @@ async function applyStatus(status, outdated = false) {
   page.ownVersion = decided.own;
   if (outdated) return;
   const drops = page.drops;
-  if (decided.load && (await loadData()) && decided.notice) notifyUnlessDropped(drops, UPDATED_TEXT);
+  const loaded = decided.load && (await loadData());
+  if (loaded && decided.notice) notifyUnlessDropped(drops, UPDATED_TEXT);
+  if (!loaded) applySound(status.sound); // the data that was loaded brought a newer one
   const changed = status.state !== page.state;
   Object.assign(page, pageState(status));
   renderView();
@@ -995,15 +1202,20 @@ async function checkState() {
   else notify(errorText(answer), true);
 }
 
-// Ask the state every POLL_MS; not while a change or the approval is on its way (it asks itself when it needs to).
+// Ask the state every POLL_MS, or SOUND_POLL_MS while a sound is on its way; not while a change or the approval is on its way (it asks itself when it needs to).
 async function pollLoop() {
   try {
     if (!page.busy) await checkState();
   } catch (error) {
     if (!(error instanceof Stopped)) notify(SERVER_ERROR_TEXT, true);
   } finally {
-    if (!page.stopped) page.pollTimer = setTimeout(pollLoop, POLL_MS);
+    schedulePoll();
   }
+}
+
+function schedulePoll() {
+  clearTimeout(page.pollTimer);
+  if (!page.stopped) page.pollTimer = setTimeout(pollLoop, soundPending() ? SOUND_POLL_MS : POLL_MS);
 }
 
 // ---- drawing the data -------------------------------------------------------------------------
@@ -1018,7 +1230,7 @@ function renderData() {
   renderTrack();
   renderTranscript();
   sizeCaption();
-  page.shown = { caption: null, lit: -1 };
+  page.shown = { caption: null, lit: -1, raised: false };
   tick();
   renderPop();
 }
@@ -1030,6 +1242,7 @@ function renderData() {
 function connect() {
   onServerGone(serverGone);
   connectEditor({ closePop, holdAt, playSpan, refreshCaption, sendChange, showInPanel });
+  connectSound({ closePop, refreshControls, sendChange });
 }
 
 function bind() {
@@ -1042,14 +1255,19 @@ function bind() {
   $("asr").addEventListener("click", goToTypo);
   $("play").addEventListener("click", togglePlay);
   $("slow").addEventListener("click", toggleSlow);
+  $("sound").addEventListener("click", toggleSoundCard);
   $("reveal").addEventListener("click", reveal);
   player.addEventListener("click", togglePlay);
   track.addEventListener("click", seekOnTrack);
   sentencesBox.addEventListener("click", onTranscriptClick);
   sentencesBox.addEventListener("keydown", onTranscriptKey);
   document.addEventListener("pointerdown", onPointerDown);
+  document.addEventListener("mousedown", onMouseDown);
+  document.addEventListener("mouseup", onMouseUp);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closePop();
+    if (event.key !== "Escape") return;
+    closePop();
+    closeSoundCard();
   });
   video.addEventListener("play", renderPlay);
   video.addEventListener("pause", renderPlay);

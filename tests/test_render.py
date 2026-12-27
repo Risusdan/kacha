@@ -36,6 +36,7 @@ from helpers import (
 )
 from media_fixtures import make_clip
 
+import pipeline.render as render_module
 from pipeline import punch, words
 from pipeline.captions import caption_top_px, write_ass
 from pipeline.cli import main
@@ -375,7 +376,7 @@ def test_the_graph_crops_the_base_window_and_zooms_each_shot(tmp_path):
 def test_args_pin_output_spec(tmp_path):
     fs = tmp_path / "f.txt"
     args = build_ffmpeg_args(Path("/v.mov"), Path("/c.wav"), flat([Segment(0, 1)]), BASE, tmp_path / "o.mp4", fs)
-    for want in ("h264_videotoolbox", "12000k", "192k", "48000", "aac", "+faststart"):
+    for want in ("h264_videotoolbox", "12000k", "256k", "48000", "aac", "+faststart"):
         assert want in args
     graph = fs.read_text()
     # every frame is scaled once, by zoompan, from the base window to 1080x1920
@@ -391,7 +392,7 @@ def test_args_and_graph_are_exactly_the_specified_ones(tmp_path):
         "-hide_banner", "-loglevel", "verbose", "-y", "-i", "/v.mov", "-i", "/c.wav",
         "-/filter_complex", str(fs), "-map", "[v]", "-map", "1:a",
         "-c:v", "h264_videotoolbox", "-b:v", "12000k", "-profile:v", "high", "-r", "30", "-fps_mode", "cfr",
-        "-tag:v", "avc1", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-tag:v", "avc1", "-c:a", "aac", "-aac_tns", "0", "-aac_pns", "0", "-aac_is", "0", "-b:a", "256k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", str(tmp_path / "o.mp4"),
     ]
 
@@ -430,7 +431,7 @@ def test_the_graph_overlays_each_scene_after_the_zoom_and_before_the_captions(tm
 
 # ---- the video bitrate follows the reel length ------------------------------------------------
 
-AUDIO_BPS = 192_000
+AUDIO_BPS = 256_000
 BUDGET_BYTES = 0.95 * 300_000_000  # what the file of a reel may weigh: 5 % under the 300 MB limit
 
 
@@ -460,7 +461,7 @@ def test_video_bitrate_keeps_the_estimated_file_within_the_size_budget_and_uses_
 
 
 def test_video_bitrate_never_rises_with_the_length_and_is_a_whole_number_of_kbit():
-    rates = [video_bitrate(seconds / 2) for seconds in range(1, 1088)]  # 0.5 s to 543.5 s
+    rates = [video_bitrate(seconds / 2) for seconds in range(1, 1072)]  # 0.5 s to 535.5 s
     assert rates == sorted(rates, reverse=True)
     assert all(rate % 1000 == 0 for rate in rates)
     assert rates[0] == 12_000_000 and rates[-1] >= 4_000_000
@@ -494,8 +495,7 @@ def test_ffmpeg_rate_spelling():
     """Every rate is written in whole kilobits, the cap too (ffmpeg's k is 1000)."""
     assert _ffmpeg_rate(12_000_000) == "12000k"
     assert _ffmpeg_rate(4_003_000) == "4003k"
-    assert _ffmpeg_rate(192_000) == "192k"
-    assert AUDIO_BITRATE == 192_000 and _ffmpeg_rate(AUDIO_BITRATE) == "192k"  # what -b:a is given
+    assert AUDIO_BITRATE == 256_000 and _ffmpeg_rate(AUDIO_BITRATE) == "256k"  # what -b:a is given
 
 
 def test_no_segments_is_a_pipeline_error(tmp_path):
@@ -507,14 +507,14 @@ def test_no_segments_is_a_pipeline_error(tmp_path):
 
 
 def test_exact_minimum_bitrate_is_accepted(tmp_path):
-    """The size budget (285 MB, 2.28e9 bit) over 543.8 s is 4_192_718 bit/s; less the 192_000 of the audio, 4_000_718,
-    which is 4_000_000 when rounded down to a whole kbit/s: the rate that is just allowed. A second longer (544.8 s) it
-    is 3_993_000."""
-    assert video_bitrate(543.8) == 4_000_000
+    """The size budget (285 MB, 2.28e9 bit) over 535.7 s is 4_256_113 bit/s; less the 256_000 of the audio, 4_000_113,
+    which is 4_000_000 when rounded down to a whole kbit/s: the rate that is just allowed. A second longer (536.7 s) it
+    is 3_992_000."""
+    assert video_bitrate(535.7) == 4_000_000
     fs, out = tmp_path / "f.txt", tmp_path / "o.mp4"
-    assert bitrate_arg(build_ffmpeg_args(Path("/v.mov"), Path("/c.wav"), flat([Segment(0, 543.8)]), BASE, out, fs)) == "4000k"
-    with pytest.raises(PipelineError, match="544.8 s") as e:
-        video_bitrate(544.8)
+    assert bitrate_arg(build_ffmpeg_args(Path("/v.mov"), Path("/c.wav"), flat([Segment(0, 535.7)]), BASE, out, fs)) == "4000k"
+    with pytest.raises(PipelineError, match="536.7 s") as e:
+        video_bitrate(536.7)
     assert "4 Mbps" in e.value.message
 
 
@@ -739,15 +739,79 @@ def test_render_brings_the_voice_to_minus_14_lufs_with_true_peaks_under_minus_1_
     assert true_peak <= -1.0
 
 
-def test_a_render_made_before_the_voice_treatment_is_made_again(approved_project):
-    """A render record of no version (made before the voice treatment) is not done: the next step is render, and
-    render makes the final again instead of skipping it."""
+def with_voice(p, voice: dict):
+    """`p` with these voice settings in its edit.json, and gate 1 approved for it."""
+    e = json.loads(p.edit_path.read_text())
+    p.edit_path.write_text(json.dumps(e | {"voice": voice}, ensure_ascii=False))
+    return force_gate1_open(p)
+
+
+def test_the_louder_setting_brings_the_voice_to_minus_11_5_lufs(approved_project, no_output_check):
+    """no_output_check only spares the run its picture checks; the sound of the final is measured here."""
+    out = Path(render(with_voice(approved_project, {"loudness": "louder"}))["out"])
+    integrated, true_peak = loudness(out)
+    assert integrated == pytest.approx(-11.5, abs=1.0)
+    assert true_peak <= -1.0
+
+
+def test_the_voice_is_shaped_whole_then_cut_then_levelled(approved_project, monkeypatch):
+    p, seen = with_voice(approved_project, {"even": "off"}), []
+    settings = {"denoise": "mid", "even": "off", "clarity": "some", "loudness": "standard"}
+    work = p.work / "render"
+
+    def noted(name):
+        real = getattr(render_module, name)
+
+        def call(*args, **kwargs):
+            seen.append((name, args, kwargs))
+            return real(*args, **kwargs)
+        monkeypatch.setattr(render_module, name, call)
+
+    for name in ("shape_voice", "cut_audio", "level_voice"):
+        noted(name)
+    render(p, runner=recording([]))
+    log = work / "voice.log"
+    assert seen == [
+        ("shape_voice", (p.work / "audio48k.wav", work / "shaped.wav", settings, log), {}),
+        ("cut_audio", (work / "shaped.wav", segments_of(p), work / "cut.wav"), {"subtype": "PCM_24"}),
+        ("level_voice", (work / "cut.wav", work / "voice.wav", settings, log), {"aac_bitrate": 256_000}),
+    ]
+    assert sf.info(str(work / "cut.wav")).subtype == "PCM_24"
+    assert not (work / "shaped.wav").exists()  # as long as the source in 32 bits: of no use after the cut
+
+
+@pytest.mark.parametrize("failing", ["shape_voice", "cut_audio", "level_voice"])
+def test_a_render_that_fails_on_the_voice_leaves_no_shaped_sound(approved_project, monkeypatch, failing):
+    def boom(*args, **kwargs):
+        raise PipelineError("boom")
+
+    monkeypatch.setattr(render_module, failing, boom)
+    with pytest.raises(PipelineError, match="boom"):
+        render(approved_project)
+    assert not (approved_project.work / "render" / "shaped.wav").exists()
+
+
+def test_voice_settings_changed_after_the_approval_need_a_new_one(approved_project):
+    p = approved_project
+    e = json.loads(p.edit_path.read_text())
+    p.edit_path.write_text(json.dumps(e | {"voice": {"even": "off"}}, ensure_ascii=False))
+    with pytest.raises(PipelineError, match="gate1 not approved for the current storyboard"):
+        render(p)
+
+
+@pytest.mark.parametrize("version", [None, 3], ids=["before-the-treatment", "before-the-settings"])
+def test_a_render_made_before_a_change_of_the_voice_treatment_is_made_again(approved_project, version):
+    """A render record of no version or of version 3 is not done: the next step is render, which makes the final again
+    instead of skipping it. The approval is of the storyboard, and stays."""
     p = approved_project
     render(p)
     state = load_state(p)
     del state["steps"]["render"]["version"]
+    if version is not None:
+        state["steps"]["render"]["version"] = version
     save_state(p, state)
     assert not step_done(p, "render") and next_step(p) == "render"
+    assert gate_ok(p, "gate1")
     assert render(p)["skipped"] is False
     assert step_done(p, "render") and next_step(p) == "done"
 
@@ -957,8 +1021,6 @@ def test_render_refuses_when_the_font_log_shows_a_system_font(approved_project):
 
 
 def test_render_refuses_an_output_that_breaks_the_spec(approved_project, monkeypatch):
-    import pipeline.render as render_module
-
     monkeypatch.setattr(render_module, "check_output", lambda path, seconds: ["video is 720x1280, expected 1080x1920"])
     with pytest.raises(PipelineError) as e:
         render(approved_project)
@@ -971,7 +1033,6 @@ def test_render_refuses_an_output_that_breaks_the_spec(approved_project, monkeyp
 def test_temp_output_removed_when_check_raises(approved_project, monkeypatch, failure):
     """Whatever raises after ffmpeg wrote out/final.tmp.mp4 (the check of the file, the read of the log, the rename),
     the temporary file does not stay behind."""
-    import pipeline.render as render_module
 
     p = approved_project
     real_replace = render_module.os.replace
@@ -1018,9 +1079,9 @@ def plant_old_final(p) -> bytes:
 
 @pytest.mark.parametrize(
     ("owner", "name"),
-    [("pipeline.render", "cut_audio"), ("pipeline.render", "treat_voice"), ("pipeline.render", "write_ass"),
-     ("shutil", "copyfile")],
-    ids=["cut_audio", "treat_voice", "write_ass", "font-copy"],
+    [("pipeline.render", "shape_voice"), ("pipeline.render", "cut_audio"), ("pipeline.render", "level_voice"),
+     ("pipeline.render", "write_ass"), ("shutil", "copyfile")],
+    ids=["shape_voice", "cut_audio", "level_voice", "write_ass", "font-copy"],
 )
 def test_a_render_that_fails_early_leaves_no_final_file_of_an_earlier_edit(approved_project, monkeypatch, owner, name):
     """The old file goes before anything else of the render is done, so no early failure keeps it."""
@@ -1432,7 +1493,7 @@ def test_graph_renders_a_reel_of_more_than_a_hundred_segments(tmp_path):
 
 
 def test_a_forced_low_video_bitrate_gives_a_file_of_that_overall_bit_rate(tmp_path, monkeypatch):
-    """A real encode of 8 s of a busy picture at a forced 4 Mbps lands near 4 Mbps plus the 192 kbit/s of the audio
+    """A real encode of 8 s of a busy picture at a forced 4 Mbps lands near 4 Mbps plus the 256 kbit/s of the audio
     (measured 4.27 Mbit/s overall: the target is held closely, which the size budget of video_bitrate relies on)."""
     monkeypatch.setattr("pipeline.render.video_bitrate", lambda duration_s: 4_000_000)
     clip = make_clip(tmp_path / "src", seconds=8)  # the testsrc2 pattern
@@ -1443,7 +1504,7 @@ def test_a_forced_low_video_bitrate_gives_a_file_of_that_overall_bit_rate(tmp_pa
         capture_output=True, text=True, check=True,
     )
     overall = float(json.loads(done.stdout)["format"]["bit_rate"])
-    assert overall == pytest.approx(4_000_000 + 192_000, rel=0.1)
+    assert overall == pytest.approx(4_000_000 + 256_000, rel=0.1)
 
 
 # ---- the phone preview ------------------------------------------------------------------------

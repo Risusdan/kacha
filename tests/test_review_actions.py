@@ -32,6 +32,7 @@ from pipeline.review_actions import (
     ChangeRefused,
     VersionConflict,
     apply_change,
+    preview_caption,
     remove_sentence,
     restore_sentence,
     set_caption,
@@ -88,6 +89,10 @@ def change_restore(sentence):
 
 def change_caption(sentence, text):
     return {"type": "caption", "sentence": sentence, "text": text}
+
+
+def change_highlight(sentence, start, end, on=True):
+    return {"type": "highlight", "sentence": sentence, "from": start, "to": end, "on": on}
 
 
 def undo_file(p):
@@ -727,6 +732,148 @@ def test_set_caption_returns_a_new_edit_and_leaves_the_one_it_is_given(tmp_path)
     assert set_caption(edit, "s99", "好")["captions"]["text"] == {"s99": "好"}  # validate checks the id
 
 
+# ---- highlights --------------------------------------------------------------------------------
+
+
+def with_highlights(*items, sid="s02", **captions):
+    """A mutate for project_for: captions.highlights of `sid` (今天我們來聊剪輯。) holds `items`, (char, text)."""
+
+    def mutate(edit):
+        edit["captions"] |= captions
+        edit["captions"]["highlights"] = {sid: [{"char": char, "text": text} for char, text in items]}
+
+    return mutate
+
+
+def highlights(p):
+    return load_edit(p.edit_path)["captions"].get("highlights")
+
+
+def test_a_highlight_is_written_with_its_place_and_its_text(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    out = apply_change(p, edit_version(p), change_highlight("s02", 6, 8))
+    assert highlights(p) == {"s02": [{"char": 6, "text": "剪輯"}]}
+    assert out == {"version": edit_version(p)} and edit_stage(p) is None
+
+
+@pytest.mark.parametrize("start, end, expected", [
+    (0, 2, [(0, "今天"), (6, "剪輯")]),
+    (5, 7, [(5, "聊剪輯")]),        # over a part of the old one
+    (4, 6, [(4, "來聊剪輯")]),      # up to it
+    (0, 9, [(0, "今天我們來聊剪輯")]),  # all of it: the full stop does not show
+])
+def test_a_highlight_joins_the_ones_it_meets(tmp_path, start, end, expected):
+    p, _, _ = project_for(tmp_path, with_highlights((6, "剪輯")))
+    apply_change(p, edit_version(p), change_highlight("s02", start, end))
+    assert highlights(p) == {"s02": [{"char": char, "text": text} for char, text in expected]}
+
+
+def test_a_highlight_is_a_place_in_the_changed_caption_text(tmp_path):
+    p, _, _ = project_for(tmp_path, lambda edit: edit["captions"].update(text={"s02": "來聊剪輯"}))
+    apply_change(p, edit_version(p), change_highlight("s02", 2, 4))
+    assert highlights(p) == {"s02": [{"char": 2, "text": "剪輯"}]}
+
+
+def test_a_highlight_is_taken_off_and_the_emptied_keys_go_with_it(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "今天"), (6, "剪輯")))
+    apply_change(p, edit_version(p), change_highlight("s02", 0, 2, on=False))
+    assert highlights(p) == {"s02": [{"char": 6, "text": "剪輯"}]}
+    apply_change(p, edit_version(p), change_highlight("s02", 5, 8, on=False))
+    assert "highlights" not in load_edit(p.edit_path)["captions"]
+
+
+def test_a_part_of_a_highlight_can_be_taken_off(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "今天我們")))
+    apply_change(p, edit_version(p), change_highlight("s02", 1, 3, on=False))
+    assert highlights(p) == {"s02": [{"char": 0, "text": "今"}, {"char": 3, "text": "們"}]}
+
+
+def test_the_highlights_of_other_sentences_stay(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "第一"), sid="s01"))
+    apply_change(p, edit_version(p), change_highlight("s02", 0, 2))
+    apply_change(p, edit_version(p), change_highlight("s02", 0, 2, on=False))
+    assert highlights(p) == {"s01": [{"char": 0, "text": "第一"}]}
+
+
+@pytest.mark.parametrize("change", [
+    change_highlight("s02", 2, 2), change_highlight("s02", 3, 2), change_highlight("s02", -1, 2),
+    change_highlight("s02", 6, 99), change_highlight("s02", False, 2), change_highlight("s02", "0", 2),
+    change_highlight("s02", 0, 2, on=1), change_highlight("s02", 8, 9),  # only the full stop
+    change_highlight("s99", 0, 2), change_highlight(None, 0, 2),
+    {"type": "highlight", "sentence": "s02", "from": 0, "to": 2},
+])
+def test_a_highlight_that_cannot_be_is_refused(tmp_path, change):
+    p, _, _ = project_for(tmp_path)
+    before = p.edit_path.read_bytes()
+    with pytest.raises(ChangeRefused) as refused:
+        apply_change(p, edit_version(p), change)
+    assert refused.value.message == REFUSED_TEXT
+    assert_nothing_written(p, before)
+
+
+def test_a_highlight_in_a_removed_sentence_is_refused(tmp_path):
+    p, _, _ = project_for(tmp_path, removed_by_claude(("s02", "s02")))
+    with pytest.raises(ChangeRefused):
+        apply_change(p, edit_version(p), change_highlight("s02", 0, 2))
+
+
+def test_a_highlight_for_an_old_version_is_refused(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    old = edit_version(p)
+    apply_change(p, old, change_caption("s02", "來聊剪輯"))
+    with pytest.raises(VersionConflict):
+        apply_change(p, old, change_highlight("s02", 6, 8))
+    assert highlights(p) is None
+
+
+def test_a_removed_sentence_has_its_highlights_again_when_it_is_restored(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((6, "剪輯")))
+    apply_change(p, edit_version(p), change_remove("s02"))
+    apply_change(p, edit_version(p), change_restore("s02"))
+    assert highlights(p) == {"s02": [{"char": 6, "text": "剪輯"}]}
+
+
+def test_a_changed_caption_takes_its_highlights_along_and_back(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "今天"), (6, "剪輯")))
+    apply_change(p, edit_version(p), change_caption("s02", "我們來聊剪輯吧"))
+    assert highlights(p) == {"s02": [{"char": 4, "text": "剪輯"}]}
+    apply_change(p, edit_version(p), change_caption("s02", None))
+    assert highlights(p) == {"s02": [{"char": 6, "text": "剪輯"}]}
+
+
+def test_going_back_to_the_own_text_names_the_highlight_that_goes_with_the_caption(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "今天"), (6, "拍片"), text={"s02": "今天我們來聊拍片"}))
+    out = apply_change(p, edit_version(p), change_caption("s02", None))
+    assert out == {"version": edit_version(p), "dropped": ["拍片"]}
+    assert highlights(p) == {"s02": [{"char": 0, "text": "今天"}]}
+
+
+def test_a_changed_caption_that_keeps_no_highlighted_word_has_none(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((6, "剪輯")))
+    out = apply_change(p, edit_version(p), change_caption("s02", "今天我們來聊拍片"))
+    assert out["dropped"] == ["剪輯"]
+    assert "highlights" not in load_edit(p.edit_path)["captions"]
+
+
+def test_the_preview_shows_the_highlights_the_saved_caption_will_have_and_names_the_lost_ones(tmp_path):
+    p, _, _ = project_for(tmp_path, with_highlights((0, "今天"), (6, "剪輯")))
+    before = p.edit_path.read_bytes()
+    assert preview_caption(p, "s02", "我們來聊剪輯吧") == {
+        "lines": [[{"text": "我們來聊", "big": False, "gap": False}, {"text": "剪輯", "big": True, "gap": True},
+                   {"text": "吧", "big": False, "gap": True}]],
+        "dropped": ["今天"],
+    }
+    assert p.edit_path.read_bytes() == before
+
+
+def test_the_preview_breaks_lines_with_the_width_of_the_highlight(tmp_path):
+    text = "今天我們來聊剪輯和拍片的各種技巧"  # 16 characters: one line, two with four of them highlighted
+    p, _, _ = project_for(tmp_path)
+    assert len(preview_caption(p, "s02", text)["lines"]) == 1
+    apply_change(p, edit_version(p), change_highlight("s02", 0, 4))
+    assert len(preview_caption(p, "s02", text)["lines"]) == 2
+
+
 # ---- the pure steps ---------------------------------------------------------------------------
 
 
@@ -841,3 +988,64 @@ def test_a_change_writes_only_inside_work(tmp_path):
     after = tree(p.dir)
     changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
     assert changed - {"state.json"} == {"work/edit.json", "work/review-undo.json"}
+
+
+# ---- the voice ---------------------------------------------------------------------------------
+
+
+def change_voice(item, value):
+    return {"type": "voice", "item": item, "value": value}
+
+
+RESET_VOICE = {"type": "voice", "reset": True}
+
+
+def test_a_voice_setting_writes_only_its_own_key(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    before = load_edit(p.edit_path)
+    out = apply_change(p, edit_version(p), change_voice("even", "off"))
+    assert out == {"version": edit_version(p)}
+    assert load_edit(p.edit_path) == before | {"voice": {"even": "off"}}
+    apply_change(p, edit_version(p), change_voice("clarity", "more"))
+    apply_change(p, edit_version(p), change_voice("even", "mid"))  # back to the default value
+    assert load_edit(p.edit_path) == before | {"voice": {"even": "mid", "clarity": "more"}}
+    assert edit_stage(p) is None and not (p.work / UNDO_FILE).exists()
+
+
+def test_resetting_the_voice_drops_all_of_it(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    before = load_edit(p.edit_path)
+    apply_change(p, edit_version(p), RESET_VOICE)  # nothing to reset
+    assert load_edit(p.edit_path) == before
+    apply_change(p, edit_version(p), change_voice("loudness", "louder"))
+    apply_change(p, edit_version(p), RESET_VOICE)
+    assert load_edit(p.edit_path) == before
+
+
+def test_a_voice_change_leaves_the_undo_record_alone(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    apply_change(p, edit_version(p), {"type": "remove", "sentence": "s02"})
+    record = (p.work / UNDO_FILE).read_bytes()
+    apply_change(p, edit_version(p), change_voice("even", "mid"))
+    apply_change(p, edit_version(p), RESET_VOICE)
+    assert (p.work / UNDO_FILE).read_bytes() == record
+
+
+@pytest.mark.parametrize("change", [
+    change_voice("bass", "mid"), change_voice("even", "light"), change_voice("even", None), change_voice(["even"], "mid"),
+    {"type": "voice"}, {"type": "voice", "item": "even"}, {"type": "voice", "reset": False},
+    {"type": "voice", "reset": 1},
+], ids=str)
+def test_a_voice_change_the_page_does_not_send_is_refused(tmp_path, change):
+    p, _, _ = project_for(tmp_path)
+    before = p.edit_path.read_bytes()
+    with pytest.raises(ChangeRefused) as refused:
+        apply_change(p, edit_version(p), change)
+    assert refused.value.message == REFUSED_TEXT and refused.value.reasons
+    assert p.edit_path.read_bytes() == before
+
+
+def test_a_voice_change_for_an_old_version_is_a_conflict(tmp_path):
+    p, _, _ = project_for(tmp_path)
+    with pytest.raises(VersionConflict):
+        apply_change(p, "0" * 64, change_voice("even", "mid"))

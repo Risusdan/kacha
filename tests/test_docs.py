@@ -1,5 +1,6 @@
 """The docs Claude reads (CLAUDE.md and the two skills) and the third-party licence register."""
 
+import json
 import os
 import re
 import shutil
@@ -9,16 +10,18 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from helpers import default_edit, transcript_and_trims
 
 from pipeline.captions import LONG_WORD_WARNING
 from pipeline.cli import registered_commands
 from pipeline.scenes import CARDS
-from pipeline.edit import UNCHANGED_EDIT_WARNING
+from pipeline.edit import UNCHANGED_EDIT_WARNING, highlight_ranges, validate_edit
 from pipeline.render import PREVIEW_OVER
 from pipeline.scene_render import NODE_MISSING
 from pipeline.scenes import CARDS
 from pipeline.storyboard import NOT_VALIDATED_REFUSAL, OLDER_FILES_REFUSAL
 from pipeline.trim import FEW_PAUSES_WARNING
+from pipeline.voice_settings import DEFAULTS, ITEMS
 from pipeline.words import WORDS_FILE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +33,7 @@ REVISION_SPEC = "docs/superpowers/specs/2026-11-12-phase1-revision-design.md"
 SCENES_SPEC = "docs/superpowers/specs/2026-11-15-remotion-foundation-design.md"
 # a sentence or candidate id (s05, t03) that stands alone or next to Chinese characters, not inside a longer word or number
 ID = re.compile(r"(?<![A-Za-z0-9])[st]\d{2}(?!\d)")
+FENCED_JSON = re.compile(r"```json\n(.*?)\n```", re.S)
 FENCED = re.compile(r"```(?:text)?\n(.*?)```", re.S)
 
 
@@ -222,6 +226,69 @@ def test_storyboard_skill_explains_notes_and_caption_text():
     assert "`notes`" in text and "captions.text" in text and "建議" in text and "。因為" in text
 
 
+HIGHLIGHT_SPEC = "docs/superpowers/specs/2026-12-22-caption-highlight-design.md"
+
+
+def test_storyboard_skill_explains_highlights_with_an_example_validate_accepts():
+    text = DOCS[2].read_text(encoding="utf-8")
+    keys = text.split("## 本期的鍵")[1].split("\n\n")[1]
+    assert "`captions`" in keys
+    section = text.split("### captions.highlights：劃重點")[1].split("\n## ")[0].split("\n### ")[0]
+    captions = json.loads("{" + FENCED_JSON.search(section).group(1) + "}")["captions"]
+    (sid, sentence), = re.findall(r"`(s\d\d)` 的字幕是「(.+?)」", section)
+    transcript, trims = transcript_and_trims(sentence, sentence)
+    transcript["sentences"][0]["id"] = sid
+    trims["bounds"] = {sid: trims["bounds"]["s01"]}
+    edit = {**default_edit(transcript, trims), "captions": captions}
+    assert validate_edit(edit, transcript, trims) == []
+    assert highlight_ranges(edit, sid)
+    for words in ("captions.text", "不替他挑", "1.5 倍", "問他"):
+        assert words in section, words
+
+
+def test_the_docs_say_that_the_user_picks_the_highlights():
+    reel = DOCS[1].read_text(encoding="utf-8")
+    assert "### 劃重點" in reel and "不替他挑" in reel.split("### 劃重點")[1].split("\n### ")[0]
+    assert "`captions.highlights`" in reel.split("## 6.")[1].split("\n## ")[0]  # checked again after transcribe ran
+    assert "`captions.highlights`" in DOCS[2].read_text(encoding="utf-8").split("## 寫完一定跑 validate")[1]
+    assert HIGHLIGHT_SPEC in DOCS[0].read_text(encoding="utf-8")
+    done, todo = FEATURE.read_text(encoding="utf-8").split("## 待開發")
+    assert "劃重點" in done and "劃重點" not in todo
+    for name in ("README.md", "docs/features.md"):
+        assert "劃重點" in (ROOT / name).read_text(encoding="utf-8"), name
+
+
+VOICE_SPEC = "docs/superpowers/specs/2026-12-23-voice-settings-design.md"
+
+
+def test_storyboard_skill_explains_every_voice_setting_with_an_example_validate_accepts():
+    text = DOCS[2].read_text(encoding="utf-8")
+    assert "`voice`" in text.split("## 本期的鍵")[1].split("\n\n")[1]
+    section = text.split("## voice：聲音")[1].split("\n## ")[0]
+    transcript, trims = transcript_and_trims("今天來聊三個小技巧。", "今天來聊三個小技巧。")
+    voice = json.loads("{" + FENCED_JSON.search(section).group(1) + "}")["voice"]
+    assert validate_edit({**default_edit(transcript, trims), "voice": voice}, transcript, trims) == []
+    for item in ITEMS:
+        row = next(line for line in section.splitlines() if line.startswith(f"| `{item.key}`"))
+        named = [f"`{value}` {name}" + ("（預設）" if DEFAULTS[item.key] == value else "") for value, name in item.options]
+        assert item.label in row and "、".join(named) in row, item.key
+    for words in ("聽不到", "沒提"):  # Claude cannot hear it, and changes nothing unasked
+        assert words in section, words
+
+
+def test_the_docs_say_that_the_user_sets_the_voice():
+    reel = DOCS[1].read_text(encoding="utf-8")
+    assert "### 聲音" in reel and "聽不到" in reel.split("### 聲音")[1].split("\n### ")[0]
+    assert "是改程式，不是改 `edit.json`" not in reel  # what it said before the settings
+    assert VOICE_SPEC in DOCS[0].read_text(encoding="utf-8")
+    assert VOICE_SPEC in ORIGINAL_SPEC.read_text(encoding="utf-8")
+    done, todo = FEATURE.read_text(encoding="utf-8").split("## 待開發")
+    assert "拉近大小聲" in done and "聲音更大" not in todo
+    for name in ("README.md", "docs/features.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "「聲音」" in text and "聽原音" in text, name
+
+
 def test_feature_list_has_the_review_page_and_caption_editing():
     done = FEATURE.read_text(encoding="utf-8").split("## 待開發")[0]
     for words in ("審閱頁", "同意，輸出成品", "按「改字幕」", "Remote Control"):  # 「改字幕」: the caption bullet only
@@ -342,7 +409,7 @@ def test_the_docs_explain_the_version():
     headings = [line for part in done for line in part.splitlines() if line.startswith("### ")]
     assert headings
     for heading in headings:
-        assert heading.endswith(("（0.1.0）", "（0.2.0）")), heading
+        assert re.search(r"（0\.\d+\.\d+）$", heading), heading
     previews = [line for part in done for line in part.splitlines() if line.startswith("- ") and "樣張" in line]
     assert previews
     for line in previews:  # card previews came in 0.2.0, so every item that speaks of them says so

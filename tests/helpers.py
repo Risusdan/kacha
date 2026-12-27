@@ -36,6 +36,7 @@ from pipeline.project import (
     load_state,
     save_state,
 )
+from pipeline.review_voice import sound_id, sound_path
 from pipeline.scene_render import still_paths
 from pipeline.script import parse_script
 from pipeline.storyboard import build_storyboard
@@ -627,6 +628,14 @@ def stand_in_png() -> bytes:
     ok, data = cv2.imencode(".png", image)
     assert ok
     return data.tobytes()
+
+
+def stand_in_make_sound(p: Project, settings: dict[str, str], wanted=lambda: True) -> Path:
+    """review_voice.make_sound without ffmpeg: the file it would make, with a few bytes in it."""
+    path = sound_path(p, sound_id(p, settings))
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"a sound")
+    return path
 
 
 def stand_in_render_stills(p, placed, style, run=None):

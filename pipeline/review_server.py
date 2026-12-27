@@ -9,12 +9,14 @@ would otherwise overwrite each other's key. Before anything else, a request whos
 a page of another site that reaches the port through a host name of its own (DNS rebinding) gets nothing.
 
 Only the fixed routes answer. The path of a request (the part before "?") is looked up as a whole string, and no
-part of it is ever joined to a file path but the name of a still: the page files are those PAGE_FILES names in PAGE_DIR,
+part of it is ever joined to a file path but the name of a still and the id of a sound: the page files are those PAGE_FILES names in PAGE_DIR,
 the font is the style's caption font, and the videos are work/review.mp4 and out/preview.mp4, sent with byte ranges
-(byte_range), which a browser needs to seek in a video. GET /scene-stills/<name>.png sends work/scenes/<name>.png when
+(byte_range), which a browser needs to seek in a video. GET /media/voice/<id>.mp4 sends the review video with the
+treated voice, work/review-voice/<id>.mp4 (review_voice.sound_path), in the same way, when the whole path matches
+SOUND_PATH (<id> is 16 lowercase hex digits). GET /scene-stills/<name>.png sends work/scenes/<name>.png when
 the whole path matches STILL_PATH (<name> is 64 lowercase hex digits, as scene_render names a still). Any other path is
-404. The page's script is four ES modules (review.js,
-which index.html loads, and logic.js, shared.js and editor.js, which it imports by relative URL); a browser asks for
+404. The page's script is five ES modules (review.js,
+which index.html loads, and logic.js, shared.js, editor.js and sound.js, which it imports by relative URL); a browser asks for
 each of them by the route of its own name, so each is a route in PAGE_FILES.
 
 Reading a request is pipeline.review_requests: the Range header (byte_range), the Cookie headers (cookie_values), the
@@ -28,9 +30,19 @@ for it). Stills that cannot be made are a line in work/review.log, and they are 
 runs; their scenes keep a still of null, and the page shows their labels. serve_review draws them before it announces
 the page, so that the first view has them.
 
+The page plays the treated voice, so the server keeps the sound of the current edit ready (ensure_sound, with
+review_voice.make_sound): a worker thread, one at a time, makes the sound the edit asks for now, gives it up when the
+edit asks for another one meanwhile, and goes on until the current one is there. A change that lands starts it, and so
+does a GET of the state or the data while the state is "editing" or "failed", which finds what Claude changed from the
+chat. The worker holds no lock of the changes, so the page changes other things meanwhile. A sound that cannot be made
+is a line in work/review.log and is not tried again while this server runs. serve_review makes the first one before it
+announces the page.
+
 GET /api/data is review_data.page_data with the state of the page (the "state", "step", "error" and "outputs" that
 ReviewServer.state gives, from one reading, so that the page's first view needs no poll to show a step or an error);
-GET /api/state is {"version", "state", "step", "error", "outputs"} (ReviewServer.status). The state is "working" while
+GET /api/state is {"version", "state", "step", "error", "outputs"} (ReviewServer.status). Both also have "sound", the
+treated sound of the current edit: {"id", "ready", "failed"}, or null while there is none to name (no review video, an
+edit.json that cannot be read). The state is "working" while
 the approval job runs ("step" is the step it is on: "storyboard", "approve" or "render"); "done" when gate 1 is
 approved for the current storyboard, the render step is done and out/final.mp4 is there ("outputs": the paths of
 final.mp4, of preview.mp4 or None, and of out/); "failed" after the job failed ("error": FAILED_TEXT), until a change
@@ -38,14 +50,17 @@ lands, another approval starts, or a render from the chat completes ("done" outr
 is approved without the output being done (the user approved in the chat, and Claude renders); else "editing". Neither
 route takes the change lock, so the page can poll during a render.
 
-POST /api/change hands {"version", "change"} to review_actions.apply_change, one call at a time: 200 {"version"}, 409
+POST /api/change hands {"version", "change"} to review_actions.apply_change, one call at a time: 200 {"version"} (and
+"dropped", the highlights a new caption text took off, when there are any), 409
 {"error", "conflict": true} when the version is old, 422 {"error"} when the change is refused. POST
-/api/caption-lines with {"sentence", "text"} is review_actions.preview_caption: 200 {"lines"}, the lines the captions
-of that sentence would show with that caption text, or 422 {"error"} as the change of that caption text would be
+/api/caption-lines with {"sentence", "text"} is review_actions.preview_caption: 200 {"lines", "dropped"}, the lines the
+captions of that sentence would show with that caption text and the highlights it would lose, or 422 {"error"} as the change of that caption text would be
 refused; it writes nothing and, like the GET routes, takes no lock and answers in any state. POST /api/approve with
 {"version"} starts the approval job: 202 with the state of the job, 409 conflict when the version is old, 507 DISK_TEXT
 when the disk of the project has less than assets.MIN_FREE_GB GiB free, 423 OUTPUT_BUSY_TEXT while a storyboard,
-approve or render from the chat holds the project's lock (project.ProjectLock). The job runs Steps (storyboard,
+approve or render from the chat holds the project's lock (project.ProjectLock), 423 VOICE_BUSY_TEXT while the sound of
+the edit is still being made: what the user approves is a sound they could hear. One that failed does not stand in the
+way. The job runs Steps (storyboard,
 approve gate1, render) in a thread that is not a daemon and holds the change lock and the project's lock until it
 ends, so no change lands meanwhile, no command from the chat makes the same files, and stop() waits for it. The job
 fails when the version (review_data.edit_version: edit.json, transcript.json and trim.json) is no longer the approved
@@ -59,7 +74,7 @@ application/json, whose Content-Length is missing or over MAX_BODY, or whose bod
 body over MAX_BODY is read and dropped up to DRAIN_CAP bytes, so that the browser gets the 400 and not a reset
 connection; one declared longer than that is not read at all, and the connection closes after the 400. Once stop()
 has begun, no change is applied and no job starts (403), and stop() returns only after a change being applied is
-written and a job that runs has ended. The serving loop looks every SERVE_POLL_S seconds whether it should end, so
+written, a job that runs has ended and a sound being made has been given up. The serving loop looks every SERVE_POLL_S seconds whether it should end, so
 stop() waits no longer than that for it.
 
 The server stops itself when no request with the key came for idle_s seconds and no job runs (the end of a job counts
@@ -76,10 +91,10 @@ connection that sends or reads nothing for REQUEST_TIMEOUT_S ends.
 
 The server writes only inside the project folder: work/review.log; through apply_change, what it writes
 (edit.json, review-undo.json and, through validate_project and update_state, state.json with its lock file
-work/state.lock); the lock file work/output.lock, which approve() creates (ProjectLock); and through the steps what
+work/state.lock); through make_sound the sounds in work/review-voice and work/review_voice.log; the lock file work/output.lock, which approve() creates (ProjectLock); and through the steps what
 they write; and through render_stills the stills under work/scenes, work/stills.log and a folder of its own run,
 work/scenes/still-tmp-<random>. Both lock files are made when missing and never deleted. It deletes nothing of its own
-(storyboard, render and render_stills delete only what they always have, inside the project).
+(storyboard, render, render_stills and make_sound delete only what they always have, inside the project).
 """
 
 import datetime
@@ -121,6 +136,7 @@ from pipeline.review_requests import (
     reveal_request,
 )
 from pipeline.review_video import make_review_video, review_video_path
+from pipeline.review_voice import make_sound, remove_leftovers, sound_id, sound_path
 from pipeline.scene_render import render_stills
 from pipeline.storyboard import (
     NOT_VALIDATED_REFUSAL,
@@ -130,6 +146,7 @@ from pipeline.storyboard import (
     still_failure,
 )
 from pipeline.style import font_path, load_style
+from pipeline.voice_settings import voice_settings
 
 REVIEW_IDLE_S = 1800
 PAGE_DIR = Path(__file__).parent / "review_page"
@@ -138,6 +155,7 @@ SERVER_ERROR_TEXT = "審閱頁的程式出了問題，請回對話請 Claude 看
 DISK_TEXT = "磁碟可用空間不到 15 GB，請先清出空間再輸出。"
 BUSY_TEXT = "正在輸出，不能改決定。"
 OUTPUT_BUSY_TEXT = "這支影片正在別處輸出（可能是在和 Claude 的對話裡），等它完成再按同意。"  # the project lock is held
+VOICE_BUSY_TEXT = "正在換聲音，好了才能輸出。"
 APPROVED_TEXT = "已經同意了。要再改，請回對話跟 Claude 說。"
 FAILED_TEXT = "輸出失敗。請回對話請 Claude 看記錄檔。"
 JOB_STEPS = ("storyboard", "approve", "render")  # the steps of the approval job, in order
@@ -159,10 +177,12 @@ PAGE_FILES = {  # route -> (the file in PAGE_DIR, its content type)
     "/logic.js": ("logic.js", "text/javascript; charset=utf-8"),
     "/shared.js": ("shared.js", "text/javascript; charset=utf-8"),
     "/editor.js": ("editor.js", "text/javascript; charset=utf-8"),
+    "/sound.js": ("sound.js", "text/javascript; charset=utf-8"),
     "/review.css": ("review.css", "text/css; charset=utf-8"),
 }
 FONT_ROUTE = "/font/caption.ttf"
 STILL_PATH = re.compile(r"/scene-stills/([0-9a-f]{64})\.png")  # the whole path; the name is a still's
+SOUND_PATH = re.compile(r"/media/voice/([0-9a-f]{16})\.mp4")  # the whole path; the id is a sound's
 MEDIA_ROUTES = {  # route -> the video of a project it sends
     "/media/review.mp4": review_video_path,
     "/media/preview.mp4": lambda p: p.out / "preview.mp4",
@@ -171,7 +191,7 @@ MEDIA_ROUTES = {  # route -> the video of a project it sends
 
 class Refused(Exception):
     """A change or an approval the server turns down with `status` and the Chinese `text`: 403 once stop() began,
-    423 while the state does not allow it, 507 without the free space a render needs."""
+    423 while the state or the sound does not allow it, 507 without the free space a render needs."""
 
     def __init__(self, status: int, text: str):
         super().__init__(text)
@@ -298,9 +318,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._file(MEDIA_ROUTES[path](p), "video/mp4", ranges=True)
         elif (still := STILL_PATH.fullmatch(path)) is not None:
             self._file(p.work / "scenes" / f"{still.group(1)}.png", "image/png")
+        elif (sound := SOUND_PATH.fullmatch(path)) is not None:
+            self._file(sound_path(p, sound.group(1)), "video/mp4", ranges=True)
         elif path == "/api/data":
             review.ensure_stills()
-            self._json(200, {**page_data(p), **review.state()})
+            self._json(200, {**page_data(p), **review.state_and_sound()})
         elif path == "/api/state":
             self._json(200, review.status())
         else:
@@ -313,7 +335,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, review.change(version, change))
         elif path == "/api/caption-lines":  # reads only: no lock, so it answers while a change is applied
             sentence, text = caption_request(content_type, self._body())
-            self._json(200, {"lines": preview_caption(review.p, sentence, text)})
+            self._json(200, preview_caption(review.p, sentence, text))
         elif path == "/api/approve":
             self._json(202, review.approve(approve_request(content_type, self._body())))
         elif path == "/api/reveal":
@@ -446,12 +468,18 @@ class ReviewServer:
     waits for a job, and two approvals cannot both start one. The GET routes take neither lock. stop() takes
     change_lock, so it is never called with that lock held; the job never calls it. The project's lock
     (project.ProjectLock, shared with the storyboard, approve and render commands) is taken by approve() last, without
-    waiting, and let go by the job at its end, before it shows as ended."""
+    waiting, and let go by the job at its end, before it shows as ended. _sound_lock is held only for a look at which
+    sound is wanted and whether a worker runs, and nothing else is taken under it."""
 
     def __init__(self, p: Project, *, key: str | None = None, idle_s: float = REVIEW_IDLE_S,
                  steps: Steps | None = None, reveal: Callable[[Path], None] = reveal_in_folder,
-                 stills: Callable[..., object] | None = None):
+                 stills: Callable[..., object] | None = None, sound: Callable[..., Path | None] | None = None):
         self.p = p
+        self.sound = make_sound if sound is None else sound  # (p, settings, wanted): makes a treated sound
+        self._sound_lock = threading.Lock()  # guards the two below; never held while a sound is made
+        self._sound_worker: threading.Thread | None = None  # the thread that makes sounds; None when none does
+        self._sound_used: str | None = None  # the last ready sound the edit asked for (see ensure_sound)
+        self._sounds_failed: set[str] = set()  # sounds that could not be made: not tried again
         self.stills = render_stills if stills is None else stills  # (p, placed, style): draws the missing stills
         self._stills_lock = threading.Lock()  # one run of the stills at a time
         self._unmade: set[Path] = set()  # stills that could not be made: not tried again
@@ -518,7 +546,8 @@ class ReviewServer:
 
     def stop(self) -> None:
         """Stop serving and close the port. From the moment stop() begins no change is applied and no approval job
-        starts, and it returns only once a change that was being applied is written and a job that runs has ended.
+        starts, and it returns only once a change that was being applied is written, a job that runs has ended and a
+        sound that was being made has been given up.
         Stopping a server that has stopped does nothing."""
         self.closed = True
         httpd, self._httpd = self._httpd, None
@@ -528,6 +557,7 @@ class ReviewServer:
             self._thread.join()
         with self.change_lock:  # a change being applied, or the job, holds it until it is done
             pass
+        self.finish_sound()
         self._stopped.set()
 
     # -- the state
@@ -548,8 +578,17 @@ class ReviewServer:
         return _state("approved" if approved else "editing")
 
     def status(self) -> dict:
-        """GET /api/state: the version (review_data.edit_version), then the state."""
-        return {"version": edit_version(self.p), **self.state()}
+        """GET /api/state: the version (review_data.edit_version), then the state and the sound."""
+        return {"version": edit_version(self.p), **self.state_and_sound()}
+
+    def state_and_sound(self) -> dict:
+        """state(), and "sound", the treated sound of the current edit (see the module text); one that is missing is
+        started while the page can still change the edit or approve it."""
+        state = self.state()
+        if state["state"] in ("editing", "failed"):
+            self.ensure_sound()
+        wanted = self._wanted_sound()
+        return {**state, "sound": None if wanted is None else self._sound_state(wanted[0])}
 
     # -- changes and the approval
 
@@ -563,6 +602,15 @@ class ReviewServer:
         if self.state()["state"] in SETTLED:
             raise Refused(423, APPROVED_TEXT)
 
+    def _refuse_unmade_sound(self) -> None:
+        wanted = self._wanted_sound()
+        if wanted is None:
+            return
+        sound = self._sound_state(wanted[0])
+        if not sound["ready"] and not sound["failed"]:
+            self.ensure_sound()  # so that this refusal ends by itself
+            raise Refused(423, VOICE_BUSY_TEXT)
+
     def change(self, version: str, change: dict) -> dict:
         """Apply a change the page sent (review_actions.apply_change, whose refusals pass through) and return
         {"version"}. Refused once stop() began, while the approval job runs, and once the state is approved or done.
@@ -574,13 +622,14 @@ class ReviewServer:
                 self._refuse_settled()
                 result = apply_change(self.p, version, change)
                 self._failed = False
-                return result
+        self.ensure_sound()
+        return result
 
     def approve(self, version: str) -> dict:
         """Start the approval job for the edit the page saw as `version`, and return its state as it starts (202).
         Refused once stop() began, while a job runs, while edit.json has not passed validate (NotReady), when
         `version` is old (VersionConflict), once the state is approved or done, when the disk of the project has
-        less than MIN_FREE_GB GiB free, and while a storyboard, approve or render from the chat holds the project's
+        less than MIN_FREE_GB GiB free, while the sound of the edit is still being made (423 VOICE_BUSY_TEXT), and while a storyboard, approve or render from the chat holds the project's
         lock (423 OUTPUT_BUSY_TEXT; ProjectLock, taken here without waiting and let go by the job at its end). The
         checks and the start are one turn of the locks: no change lands between them, and a second approval finds
         the job running."""
@@ -594,6 +643,7 @@ class ReviewServer:
                 if version != edit_version(self.p):
                     raise VersionConflict()
                 self._refuse_settled()
+                self._refuse_unmade_sound()
                 if free_gib(self.p) < MIN_FREE_GB:
                     raise Refused(507, DISK_TEXT)
                 project_lock = ProjectLock(self.p)
@@ -658,6 +708,66 @@ class ReviewServer:
             self._job_step = None
             self.change_lock.release()
 
+    # -- the treated sound
+
+    def _wanted_sound(self) -> tuple[str, dict[str, str]] | None:
+        """(id, settings) of the sound the edit asks for now; None when there is none to name: edit.json cannot be read
+        (Claude is writing it), or the review video or the sound of the source is not there."""
+        try:
+            settings = voice_settings(load_edit(self.p.edit_path))
+            return sound_id(self.p, settings), settings
+        except PipelineError:
+            return None
+
+    def _sound_state(self, sound: str) -> dict:
+        ready = sound_path(self.p, sound).is_file()
+        return {"id": sound, "ready": ready, "failed": not ready and sound in self._sounds_failed}
+
+    def _unmade_sound(self) -> tuple[str, dict[str, str]] | None:
+        """The sound to make next: the wanted one, unless it is there, has failed or the server is closed."""
+        wanted = None if self.closed else self._wanted_sound()
+        if wanted is None:
+            return None
+        state = self._sound_state(wanted[0])
+        return None if state["ready"] or state["failed"] else wanted
+
+    def ensure_sound(self) -> None:
+        """Start the worker that makes the sound of the current edit, when that is missing and no worker runs. One that
+        is there is marked as used when the edit comes back to it: review_voice keeps the sounds used last."""
+        with self._sound_lock:
+            wanted = self._wanted_sound()
+            if wanted is not None and wanted[0] != self._sound_used:
+                with suppress(FileNotFoundError):  # still to be made
+                    os.utime(sound_path(self.p, wanted[0]))
+                    self._sound_used = wanted[0]
+            if self._sound_worker is None and self._unmade_sound() is not None:
+                worker = threading.Thread(target=self._make_sounds, name="review-sound", daemon=False)
+                worker.start()
+                self._sound_worker = worker
+
+    def finish_sound(self) -> None:
+        """Wait until no worker makes a sound."""
+        with self._sound_lock:
+            worker = self._sound_worker
+        if worker is not None:
+            worker.join()
+
+    def _make_sounds(self) -> None:
+        """The worker: make the sound the edit asks for, until that is there or has failed. It decides to end under the
+        lock ensure_sound looks under, so a change is seen by this worker or starts another one."""
+        while True:
+            with self._sound_lock:
+                wanted = self._unmade_sound()
+                if wanted is None:
+                    self._sound_worker = None
+                    return
+            sound, settings = wanted
+            try:
+                self.sound(self.p, settings, lambda: self._unmade_sound() == wanted)
+            except Exception as error:
+                self.log(f"the sound of the review page was not made: {_english(error)}")
+                self._sounds_failed.add(sound)
+
     def ensure_stills(self) -> None:
         """Draw the stills of the scenes that show that are not in work/scenes yet and were not tried before, in one
         run. render_stills refuses a whole run for one card it cannot draw, so when a run of several fails, each of
@@ -705,8 +815,8 @@ def serve_review(p: Project, *, open_browser: Callable[[str], object], announce:
     """Serve the review page of `p` until the server stops, and return {"stopped": "idle" or "stopped"} (what wait
     says). Refuses as the storyboard does, before anything is made: an edit.json that does not pass (EditInvalid), and
     one that validate has not passed on the files as they are now (OLDER_FILES_REFUSAL, NOT_VALIDATED_REFUSAL). Then
-    it makes the review video, starts server_factory(p), calls announce({"url", "port", "video"}) and then
-    open_browser(url). The server is stopped however this ends."""
+    it makes the review video and, with server_factory(p), the stills and the treated sound, starts the server, calls
+    announce({"url", "port", "video"}) and then open_browser(url). The server is stopped however this ends."""
     require_valid(p)
     stage = edit_stage(p)
     if stage == "edit":
@@ -717,6 +827,9 @@ def serve_review(p: Project, *, open_browser: Callable[[str], object], announce:
     server = server_factory(p)
     try:
         server.ensure_stills()
+        remove_leftovers(p)
+        server.ensure_sound()
+        server.finish_sound()
         url = server.start()
         announce({"url": url, "port": server.port, "video": video})
         open_browser(url)

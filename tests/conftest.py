@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from helpers import real_hf_home, stand_in_render_stills
+from helpers import real_hf_home, stand_in_make_sound, stand_in_render_stills
 
 # The real Hugging Face cache, worked out at import time from the real environment, before any
 # fixture points HOME at a fake folder. Without it the tests would download the 4.7 GB ASR model again.
@@ -38,6 +38,13 @@ def stand_in_stills(monkeypatch):
     with Node in test_scene_cards."""
     monkeypatch.setattr("pipeline.storyboard.render_stills", stand_in_render_stills)
     monkeypatch.setattr("pipeline.review_server.render_stills", stand_in_render_stills)
+
+
+@pytest.fixture(autouse=True)
+def stand_in_sound(monkeypatch):
+    """The review server makes stand-in sounds (helpers.stand_in_make_sound), so that no test of it runs ffmpeg for
+    one. The real make_sound is tested in test_review_voice."""
+    monkeypatch.setattr("pipeline.review_server.make_sound", stand_in_make_sound)
 
 
 @pytest.fixture(scope="module")

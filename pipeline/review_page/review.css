@@ -58,8 +58,8 @@ button { font: inherit; color: inherit; }
   white-space: nowrap;
   cursor: pointer;
 }
-.btn:hover:not(:disabled) { border-color: #a9c7ff; }
-.btn:disabled { opacity: .45; cursor: default; }
+.btn:hover:not(:disabled, [aria-disabled="true"]) { border-color: #a9c7ff; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: .45; cursor: default; }
 .btn:focus-visible { outline: 2px solid #9dbcff; outline-offset: 2px; }
 .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; padding: 9px 18px; font-size: 14px;
                box-shadow: 0 2px 8px rgba(47, 107, 255, .35); }
@@ -100,7 +100,7 @@ button.pill { cursor: pointer; }
 /* the main view: the player on the left, the transcript on the right */
 
 .main { display: flex; gap: 20px; padding: 16px 24px; align-items: flex-start; }
-.left { width: 320px; flex: none; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 12px; box-shadow: var(--shadow); }
+.left { position: relative; width: 320px; flex: none; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 12px; box-shadow: var(--shadow); }
 .player { position: relative; width: 100%; aspect-ratio: 9 / 16; background: #000; border-radius: 12px; overflow: hidden; cursor: pointer; }
 .player video { display: block; width: 100%; height: 100%; object-fit: contain; }
 .caption { position: absolute; left: 0; right: 0; top: 0; text-align: center; white-space: nowrap; pointer-events: none;
@@ -123,6 +123,17 @@ button.pill { cursor: pointer; }
 .playhead { position: absolute; top: -3px; bottom: -3px; width: 3px; margin-left: -1px; border-radius: 2px; background: var(--text); z-index: 1; }
 .track-ends { display: flex; justify-content: space-between; font-size: 11px; color: var(--sub); margin-top: 4px; }
 
+/* the voice card: beside the player, so that the video shows while the user tries the options, its foot by the buttons */
+.sound-card { position: absolute; left: calc(100% + 12px); bottom: 12px; z-index: 6; width: 350px; max-width: calc(100vw - 390px); background: #fff;
+              border-radius: 14px; box-shadow: var(--shadow-pop); padding: 14px 16px; font-size: 13.5px; line-height: 1.6; }
+.sound-card h4 { margin: 0 0 8px; font-size: 14.5px; }
+.sound-item { display: flex; align-items: center; gap: 6px; }
+.sound-item .lbl { width: 84px; flex: none; }
+.sound-item .btn { min-width: 52px; }
+.sound-card .hint { font-size: 12px; color: var(--sub); margin: 3px 0 10px; }
+.sound-state { min-height: 1.6em; color: var(--sub); }
+.sound-end { justify-content: space-between; margin-top: 6px; }
+
 .script { position: relative; flex: 1; min-width: 0; max-height: calc(100vh - 214px); overflow: auto; background: #fff; border: 1px solid var(--line);
           border-radius: 16px; box-shadow: var(--shadow); padding: 18px 26px; font-size: 16px; line-height: 2.2; }
 .sentence { margin: 0 0 6px; padding: 2px 30px 2px 8px; position: relative; border-radius: 8px; }
@@ -131,6 +142,9 @@ button.pill { cursor: pointer; }
       font-variant-numeric: tabular-nums; }
 .w { cursor: pointer; border-radius: 3px; }
 .w:hover { background: #eef3ff; }
+
+/* a highlighted word: bigger and yellow in the reel */
+.hl { background: #ffe45c; font-weight: 700; cursor: pointer; }
 
 .mark { cursor: pointer; border-radius: 4px; padding: 0 2px; }
 .mark.cut { color: var(--cut); background: var(--cutbg); text-decoration: line-through; }
@@ -164,6 +178,8 @@ button.tag:hover:not(:disabled) { border-color: var(--accent); color: var(--acce
 .pop { position: absolute; z-index: 5; width: 340px; max-width: calc(100% - 16px); background: #fff; border: none; border-radius: 14px;
        box-shadow: var(--shadow-pop); padding: 14px 16px; font-size: 13.5px; line-height: 1.65; }
 .pop.menu { width: auto; padding: 6px; }
+.pop.small { width: auto; padding: 8px 10px; }
+.pop.small .row, .pop.small .hint { margin-top: 0; }
 .pop h4 { margin: 0 0 8px; font-size: 14.5px; }
 .pop .said { margin: 4px 0; }
 .pop .rec { background: #f7f7f9; border-radius: 10px; padding: 8px 10px; margin: 6px 0; }
@@ -189,7 +205,7 @@ button.tag:hover:not(:disabled) { border-color: var(--accent); color: var(--acce
 .field-marks mark { background: #d7f5df; color: transparent; border-radius: 3px; }
 .field-input { position: relative; display: block; width: 100%; margin: 0; border: none; background: transparent; color: var(--text); outline: none; }
 .lines { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.lines span { background: #2b2b2e; color: #fff; border-radius: 8px; padding: 3px 10px; font-family: "ReelCaption", sans-serif; font-size: 14px; white-space: pre; }
+.lines > span { background: #2b2b2e; color: #fff; border-radius: 8px; padding: 3px 10px; font-family: "ReelCaption", sans-serif; font-size: 14px; white-space: pre; }
 .lines .error { color: #8c1d14; font-size: 13.5px; }
 .edit .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .edit .note { font-size: 12.5px; color: var(--sub); margin-top: 8px; }
@@ -209,6 +225,7 @@ button.tag:hover:not(:disabled) { border-color: var(--accent); color: var(--acce
 .swatch.listen { border-bottom: 2px dotted var(--listen); border-radius: 0; height: 8px; }
 .swatch.asr { background: var(--asrbg); }
 .swatch.gone { background: #e5e5ea; }
+.swatch.hl { background: #ffe45c; }
 
 /* the confirm dialog */
 
@@ -220,7 +237,8 @@ button.tag:hover:not(:disabled) { border-color: var(--accent); color: var(--acce
 .dialog .warn { background: var(--asrbg); border-radius: 10px; padding: 8px 12px; color: #3d2a99; margin: 6px 0; }
 .dialog p { margin: 4px 0; }
 .row { display: flex; gap: 10px; }
-.row.end { justify-content: flex-end; margin-top: 14px; }
+.row.end { justify-content: flex-end; align-items: center; margin-top: 14px; }
+.wait { margin-right: auto; font-size: 13px; color: var(--sub); }
 
 /* the views of a page that changes nothing more: working, approved in the chat, done */
 

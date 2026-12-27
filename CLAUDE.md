@@ -13,7 +13,7 @@
 ## 檔案分工
 
 - `work/edit.json` 由 Claude 和審閱頁寫，寫法見 `storyboard` skill。審閱頁是 `uv run pipeline review` 啟動的互動網頁，只在跑 `pipeline` 的這台電腦上用：使用者在頁面上的每個改動，都先通過 `validate` 才存進 `edit.json`；Claude 改了，也照舊馬上跑 `validate`。
-- `work/review-undo.json`（審閱頁「復原」用的紀錄）和 `work/review.mp4`（審閱頁播的影片）由 `pipeline review` 產生。`transcript.json`、`trim.json` 等其他檔案都由 `pipeline` 指令產生。這些檔案 Claude 只讀，不改。
+- `work/review-undo.json`（審閱頁「復原」用的紀錄）、`work/review.mp4`（審閱用的影片，聲音是錄音原本的）和 `work/review-voice/`（同一支影片加上處理過的聲音，審閱頁平常播的是它）由 `pipeline review` 產生。`transcript.json`、`trim.json` 等其他檔案都由 `pipeline` 指令產生。這些檔案 Claude 只讀，不改。
 - Claude 另外寫兩份 Markdown 筆記：專案的 `project.md`（導演的決定和使用者給過的意見），和 `studio/brand/preferences.md`（使用者的長期偏好）。
 - `studio/inbox/` 只讀：不寫、不改、不刪、不搬。
 - 使用者的素材、腳本和逐字稿不進 git，也不寫進這個 repo 的文件。文件裡的範例句子一律自己編。
@@ -59,4 +59,4 @@
   - `.claude/skills/` 和這份 `CLAUDE.md` 決定 Claude 怎麼剪，算程式，改了照「功能」或「修正」加。
 
   合併之前，照上面的規則提出新的版本號，和「要不要合併」一起問使用者。加版本號是分支在合併前的最後一個 commit。新功能寫進 `FEATURE.md` 時，標上它的版本。
-- 設計文件：`docs/superpowers/specs/2026-11-11-reels-workflow-design.md`、第 1 期改版 `docs/superpowers/specs/2026-11-12-phase1-revision-design.md`、互動審閱頁 `docs/superpowers/specs/2026-11-12-interactive-review-design.md`、推近 `docs/superpowers/specs/2026-11-15-punch-in-design.md`、動畫地基 `docs/superpowers/specs/2026-11-15-remotion-foundation-design.md`、再三張卡 `docs/superpowers/specs/2026-11-15-three-more-cards-design.md`、卡片的樣張 `docs/superpowers/specs/2026-11-15-card-previews-design.md`、版本號 `docs/superpowers/specs/2026-11-15-versioning-design.md`；實測紀錄：`docs/spikes/2026-11-11-phase0-results.md`。
+- 設計文件：`docs/superpowers/specs/2026-11-11-reels-workflow-design.md`、第 1 期改版 `docs/superpowers/specs/2026-11-12-phase1-revision-design.md`、互動審閱頁 `docs/superpowers/specs/2026-11-12-interactive-review-design.md`、推近 `docs/superpowers/specs/2026-11-15-punch-in-design.md`、動畫地基 `docs/superpowers/specs/2026-11-15-remotion-foundation-design.md`、再三張卡 `docs/superpowers/specs/2026-11-15-three-more-cards-design.md`、卡片的樣張 `docs/superpowers/specs/2026-11-15-card-previews-design.md`、版本號 `docs/superpowers/specs/2026-11-15-versioning-design.md`、字幕劃重點 `docs/superpowers/specs/2026-12-22-caption-highlight-design.md`、聲音的設定 `docs/superpowers/specs/2026-12-23-voice-settings-design.md`；實測紀錄：`docs/spikes/2026-11-11-phase0-results.md`。

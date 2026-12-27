@@ -18,6 +18,7 @@ subprocess.run replaced.
 import http.client
 import inspect
 import json
+import os
 import socket
 import sys
 import threading
@@ -27,9 +28,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from helpers import edited_project_from_script, stand_in_png, stand_in_render_stills
+from helpers import edited_project_from_script, stand_in_make_sound, stand_in_png, stand_in_render_stills
 
-from pipeline import review_server
+from pipeline import review_server, review_voice
 from pipeline.assets import MIN_FREE_GB
 from pipeline.edit import load_edit, validate_project
 from pipeline.errors import EditInvalid, PipelineError
@@ -42,6 +43,7 @@ from pipeline.review_data import NOT_READY_TEXT, edit_version, page_data
 from pipeline.review_server import (
     APPROVED_TEXT,
     BUSY_TEXT,
+    VOICE_BUSY_TEXT,
     DENIED_TEXT,
     DISK_TEXT,
     DRAIN_CAP,
@@ -59,8 +61,10 @@ from pipeline.review_server import (
 )
 from pipeline.review_requests import RangeNotSatisfiable, byte_range, cookie_values
 from pipeline.review_video import make_review_video, review_video_path
+from pipeline.review_voice import make_sound, sound_id, sound_path
 from pipeline.storyboard import NOT_VALIDATED_REFUSAL, OLDER_FILES_REFUSAL, build_storyboard
 from pipeline.style import font_path, load_style, styles_root
+from pipeline.voice_settings import DEFAULTS
 
 SCRIPT = "第一句話。今天我們來聊剪輯。第三句話。"
 ASR = "第一句話順便說一下今天我們來聊嗯剪輯另外補充一下第三句話"
@@ -225,6 +229,14 @@ def data_state(server: ReviewServer, timeout: float = 30) -> dict:
     return {key: document[key] for key in STATE_KEYS}
 
 
+def without_sound(answer: Answer) -> dict:
+    """The document of a GET /api/state or /api/data but for "sound", which the tests of the sounds look at."""
+    assert answer.status == 200
+    document = answer.json()
+    del document["sound"]
+    return document
+
+
 def assert_json(answer: Answer, status: int, document: dict, case: str = "") -> None:
     """`answer` is `document` as JSON with `status`; `case` names the request in the message of a failure."""
     assert answer.status == status, case
@@ -368,7 +380,7 @@ def test_the_page_files_are_served_by_their_fixed_names(served, tmp_path, monkey
     assert_json(ask(served.server, "GET", "/review.css"), 404, {"error": SERVER_ERROR_TEXT})
 
 
-PAGE_MODULES = ("review.js", "logic.js", "shared.js", "editor.js")  # the page's script: review.js, what it imports
+PAGE_MODULES = ("review.js", "logic.js", "shared.js", "editor.js", "sound.js")  # review.js and what it imports
 
 
 def test_every_module_of_the_page_is_served_with_the_key_and_refused_without_it(served):
@@ -492,13 +504,13 @@ def test_byte_range_at_or_past_the_end_is_not_satisfiable(header, size):
 
 
 def test_data_is_page_data_with_the_state(served):
-    assert_json(ask(served.server, "GET", "/api/data"), 200,
-                {**page_data(served.p), "state": "editing", "step": None, "error": None, "outputs": None})
-    assert_json(ask(served.server, "GET", "/api/state"), 200, editing(edit_version(served.p)))
+    assert without_sound(ask(served.server, "GET", "/api/data")) == {
+        **page_data(served.p), "state": "editing", "step": None, "error": None, "outputs": None}
+    assert without_sound(ask(served.server, "GET", "/api/state")) == editing(edit_version(served.p))
 
 
 def test_no_key_of_the_state_is_a_key_of_the_page_data(served):
-    assert not set(page_data(served.p)) & set(STATE_KEYS)
+    assert not set(page_data(served.p)) & {*STATE_KEYS, "sound"}
 
 
 def test_data_takes_the_state_from_one_snapshot(served, monkeypatch):
@@ -529,13 +541,13 @@ def test_data_while_edit_json_is_not_validated_is_409_in_chinese(served):
     assert_json(post_change(served.server, seen, cut("t01")), 409, {"error": NOT_READY_TEXT})
     assert_json(post_approve(served.server, edit_version(p)), 409, {"error": NOT_READY_TEXT})
     assert p.edit_path.read_bytes() == before
-    assert_json(ask(served.server, "GET", "/api/state"), 200, editing(edit_version(p)))
+    assert state_of(served.server) == editing(edit_version(p))
 
 
 def test_the_state_of_a_project_without_edit_json_has_a_version(served):
     p = served.p
     p.edit_path.unlink()  # Claude is writing it again
-    assert_json(ask(served.server, "GET", "/api/state"), 200, editing(edit_version(p)))
+    assert state_of(served.server) == editing(edit_version(p))
     assert_json(ask(served.server, "GET", "/api/data"), 409, {"error": NOT_READY_TEXT})
 
 
@@ -665,6 +677,19 @@ def test_a_caption_change_round_trip(served):
     assert "text" not in load_edit(p.edit_path)["captions"]
 
 
+def test_a_highlight_round_trip(served):
+    p, server = served.p, served.server
+    change = {"type": "highlight", "sentence": "s02", "from": 0, "to": 2, "on": True}
+    assert_json(post_change(server, edit_version(p), change), 200, {"version": edit_version(p)})
+    data = ask(server, "GET", "/api/data").json()
+    assert data["sentences"][1]["highlights"] == [[0, 2]]
+    assert [piece["text"] for caption in data["captions"] for piece in caption["pieces"] if piece["big"]] == [
+        "今", "天"]
+    assert_json(post_change(server, edit_version(p), {**change, "from": 8, "to": 9}), 422, {"error": REFUSED_TEXT})
+    assert_json(post_change(server, edit_version(p), {**change, "on": False}), 200, {"version": edit_version(p)})
+    assert ask(server, "GET", "/api/data").json()["sentences"][1]["highlights"] == []
+
+
 def test_a_caption_change_the_font_cannot_show_is_422_in_chinese(served):
     p = served.p
     before = p.edit_path.read_bytes()
@@ -704,7 +729,7 @@ def test_caption_lines_preview_writes_nothing(served):
     sentence = json.loads((p.work / "transcript.json").read_text(encoding="utf-8"))["sentences"][1]
     lines = break_lines(text, remap_units(sentence["text"], sentence["units"], text), font_path(style, "bold"), style)
     assert len(lines) > 1
-    assert_json(answer, 200, {"lines": [line.text for line in lines]})
+    assert_json(answer, 200, {"lines": [[{"text": line.text, "big": False, "gap": False}] for line in lines], "dropped": []})
     assert project_tree(p) == before
     assert "POST /api/caption-lines 200" in log_text(p)
 
@@ -732,7 +757,7 @@ def test_caption_lines_take_no_lock(served):
     server = served.server
     with server.change_lock:  # what a change being applied or the approval job holds
         answer = post_lines(server, {"sentence": "s01", "text": "第一句話吧"})
-    assert_json(answer, 200, {"lines": ["第一句話吧"]})
+    assert_json(answer, 200, {"lines": [[{"text": "第一句話吧", "big": False, "gap": False}]], "dropped": []})
 
 
 def test_caption_lines_keep_the_rules_of_every_post(served):
@@ -884,6 +909,8 @@ def test_stop_waits_for_a_change_being_applied(served, monkeypatch):
             socket.create_connection(("127.0.0.1", server.port), timeout=1).close()
         except ConnectionRefusedError:
             break
+        except ConnectionResetError:  # the port closed while this connection waited to be accepted
+            pass
         assert time.monotonic() < deadline
         time.sleep(0.05)
     stopper.join(timeout=0.3)
@@ -982,9 +1009,8 @@ def post_approve(server: ReviewServer, version: str, timeout: float = 30) -> Ans
 
 
 def state_of(server: ReviewServer, timeout: float = 30) -> dict:
-    answer = ask(server, "GET", "/api/state", timeout=timeout)
-    assert answer.status == 200
-    return answer.json()
+    """GET /api/state, but for "sound" (see sound_of)."""
+    return without_sound(ask(server, "GET", "/api/state", timeout=timeout))
 
 
 def settled(server: ReviewServer, timeout: float = 30) -> dict:
@@ -1354,6 +1380,8 @@ def test_stop_during_a_job_waits_for_the_job(validated, serve_job):
             socket.create_connection(("127.0.0.1", server.port), timeout=1).close()
         except ConnectionRefusedError:
             break
+        except ConnectionResetError:  # the port closed while this connection waited to be accepted
+            pass
         assert time.monotonic() < deadline
         time.sleep(0.05)
     stopper.join(timeout=0.3)
@@ -1564,6 +1592,274 @@ def test_serve_review_draws_the_stills_before_it_announces(validated):
     serve_review(p, open_browser=open_browser, announce=lambda info: events.append(("announce", info["url"])),
                  server_factory=factory)
     assert events == [("stills", 1), ("announce", servers[0].url)]
+
+
+# ---- the treated sound --------------------------------------------------------------------------
+
+
+UNEVEN = DEFAULTS | {"even": "off"}
+CLEARER = UNEVEN | {"clarity": "more"}
+
+
+class FakeSound:
+    """A stand-in for make_sound. Each call is recorded with its settings. Settings in `held` wait inside until
+    release() or until the sound is not wanted any more (then it is given up); `holding` is set once one waits. Settings
+    in `fail` raise."""
+
+    def __init__(self, held: tuple = (), fail: tuple = ()):
+        self.held, self.fail = list(held), list(fail)
+        self.calls: list[dict] = []
+        self.given_up: list[dict] = []
+        self.holding, self._go = threading.Event(), threading.Event()
+
+    def release(self) -> None:
+        self._go.set()
+
+    def __call__(self, p: Project, settings: dict, wanted) -> Path | None:
+        self.calls.append(settings)
+        if settings in self.held:
+            self.holding.set()
+            while not self._go.wait(0.01):
+                if not wanted():
+                    self.given_up.append(settings)
+                    return None
+        if settings in self.fail:
+            raise PipelineError("ffmpeg failed with exit code 1", log="review_voice.log")
+        return stand_in_make_sound(p, settings)
+
+
+@pytest.fixture
+def voiced(validated) -> Project:
+    """The validated project with a few bytes as its review video: enough for a stand-in sound."""
+    review_video_path(validated).write_bytes(b"review")
+    return validated
+
+
+@pytest.fixture
+def serve_sound(request, serve, voiced, disk):
+    """A function that starts a ReviewServer on `voiced` with this FakeSound, released before the server is stopped."""
+
+    def start(fake: FakeSound, **kwargs) -> ReviewServer:
+        server = serve(voiced, key=KEY, sound=fake, **kwargs)
+        request.addfinalizer(fake.release)
+        return server
+
+    return start
+
+
+def sound_of(server: ReviewServer, route: str = "/api/state") -> dict:
+    return ask(server, "GET", route).json()["sound"]
+
+
+def until(server: ReviewServer, key: str, timeout: float = 10) -> dict:
+    """The sound of GET /api/state once `key` ("ready" or "failed") is true."""
+    deadline = time.monotonic() + timeout
+    while not (sound := sound_of(server))[key]:
+        assert time.monotonic() < deadline, sound
+        time.sleep(0.02)
+    return sound
+
+
+def set_voice(server: ReviewServer, p: Project, item: str, value: str) -> Answer:
+    return post_change(server, edit_version(p), {"type": "voice", "item": item, "value": value})
+
+
+def write_voice(p: Project, voice: dict) -> None:
+    """What Claude does from the chat: edit.json with these voice settings, then validate."""
+    p.edit_path.write_text(json.dumps(load_edit(p.edit_path) | {"voice": voice}, ensure_ascii=False), encoding="utf-8")
+    validate_project(p)
+
+
+def test_the_sound_defaults_to_the_real_one(validated, monkeypatch):
+    monkeypatch.undo()  # the stand-in of conftest
+    assert ReviewServer(validated).sound is make_sound
+
+
+def test_the_state_and_the_data_name_the_sound_of_the_edit(voiced, serve_sound):
+    fake = FakeSound(held=(DEFAULTS,))
+    server = serve_sound(fake)
+    sound = sound_id(voiced, DEFAULTS)
+    assert sound_of(server) == {"id": sound, "ready": False, "failed": False}  # and this starts to make it
+    assert fake.holding.wait(5)
+    assert sound_of(server, "/api/data") == {"id": sound, "ready": False, "failed": False}
+    fake.release()
+    assert until(server, "ready") == {"id": sound, "ready": True, "failed": False}
+    assert fake.calls == [DEFAULTS]
+
+
+def test_a_project_without_a_review_video_has_no_sound(validated, serve):
+    fake = FakeSound()
+    assert sound_of(serve(validated, key=KEY, sound=fake)) is None and fake.calls == []
+
+
+def test_the_sound_follows_the_voice_and_nothing_else(voiced, serve_sound):
+    fake = FakeSound()
+    server = serve_sound(fake)
+    until(server, "ready")
+    assert post_change(server, edit_version(voiced), cut("t01")).status == 200
+    assert sound_of(server)["ready"] and fake.calls == [DEFAULTS]
+    assert set_voice(server, voiced, "even", "off").status == 200
+    assert until(server, "ready")["id"] == sound_id(voiced, UNEVEN)
+    assert fake.calls == [DEFAULTS, UNEVEN]
+    write_voice(voiced, {"even": "off", "clarity": "more"})  # from the chat: the next poll sees it
+    assert until(server, "ready")["id"] == sound_id(voiced, CLEARER)
+    assert fake.calls == [DEFAULTS, UNEVEN, CLEARER]
+
+
+def test_of_three_changes_in_a_row_only_the_last_is_finished(voiced, serve_sound):
+    fake = FakeSound(held=(DEFAULTS | {"denoise": "off"},))
+    server = serve_sound(fake)
+    until(server, "ready")
+    assert set_voice(server, voiced, "denoise", "off").status == 200
+    assert fake.holding.wait(5)
+    with server._sound_lock:  # the worker cannot look at the edit between the two changes
+        first = in_thread(lambda: set_voice(server, voiced, "denoise", "light"))
+        deadline = time.monotonic() + 10
+        while (load_edit(voiced.edit_path).get("voice") or {}).get("denoise") != "light":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        write_voice(voiced, {"even": "off"})
+    first[0].join(10)
+    assert until(server, "ready")["id"] == sound_id(voiced, UNEVEN)
+    assert fake.calls == [DEFAULTS, DEFAULTS | {"denoise": "off"}, UNEVEN]
+    assert fake.given_up == [DEFAULTS | {"denoise": "off"}]
+
+
+def test_going_back_to_a_sound_counts_as_using_it(voiced, serve):
+    """default, 關, default again, 清晰度: the default is the one before the last, and still there to go back to."""
+    made, clear = [], DEFAULTS | {"clarity": "more"}
+
+    def sound(p, settings, wanted):
+        path = stand_in_make_sound(p, settings)
+        made.append(settings)
+        review_voice._remove_older(p, path)
+
+    server = serve(voiced, key=KEY, sound=sound)
+    until(server, "ready")
+    for item, value in (("even", "off"), ("even", "mid"), ("clarity", "more")):
+        assert set_voice(server, voiced, item, value).status == 200
+        until(server, "ready")
+    assert made == [DEFAULTS, UNEVEN, clear]
+    for settings, status in ((DEFAULTS, 200), (UNEVEN, 404), (clear, 200)):
+        assert ask(server, "GET", f"/media/voice/{sound_id(voiced, settings)}.mp4").status == status, settings
+
+
+def test_a_sound_that_cannot_be_made_is_logged_once_and_does_not_stop_the_approval(voiced, serve_sound):
+    fake = FakeSound(fail=(UNEVEN,))
+    server = serve_sound(fake, steps=FakeSteps().steps())
+    until(server, "ready")
+    set_voice(server, voiced, "even", "off")
+    assert until(server, "failed") == {"id": sound_id(voiced, UNEVEN), "ready": False, "failed": True}
+    sound_of(server), sound_of(server, "/api/data")
+    assert fake.calls == [DEFAULTS, UNEVEN]
+    assert log_text(voiced).count("the sound of the review page was not made: ffmpeg failed with exit code 1") == 1
+    assert set_voice(server, voiced, "clarity", "more").status == 200  # another setting is tried
+    until(server, "ready")
+    assert set_voice(server, voiced, "clarity", "some").status == 200
+    assert sound_of(server)["failed"] and fake.calls == [DEFAULTS, UNEVEN, CLEARER]
+    assert post_approve(server, edit_version(voiced)).status == 202
+    settled(server)
+
+
+def test_an_unexpected_error_while_the_sound_is_made_is_a_failure_too(voiced, serve):
+    def broken(p, settings, wanted):
+        raise OSError(28, "No space left on device")
+
+    assert until(serve(voiced, key=KEY, sound=broken), "failed")
+    assert "No space left on device" in log_text(voiced)
+
+
+def test_an_approval_waits_for_the_sound(voiced, serve_sound):
+    fake, steps = FakeSound(held=(UNEVEN,)), FakeSteps()
+    server = serve_sound(fake, steps=steps.steps())
+    until(server, "ready")
+    set_voice(server, voiced, "even", "off")
+    assert VOICE_BUSY_TEXT == "正在換聲音，好了才能輸出。"
+    assert_json(post_approve(server, edit_version(voiced)), 423, {"error": VOICE_BUSY_TEXT})
+    assert steps.calls == [] and state_of(server)["state"] == "editing"
+    assert post_change(server, edit_version(voiced), cut("t01")).status == 200  # changes go on meanwhile
+    fake.release()
+    until(server, "ready")
+    assert post_approve(server, edit_version(voiced)).status == 202
+    assert settled(server)["state"] == "editing"
+    assert [call[0] for call in steps.calls] == ["storyboard", "approve", "render"]
+
+
+def test_the_voice_does_not_change_while_the_job_runs(voiced, serve_sound, request):
+    steps = FakeSteps(hold="render")
+    request.addfinalizer(steps.release)
+    server = serve_sound(FakeSound(), steps=steps.steps())
+    until(server, "ready")
+    assert post_approve(server, edit_version(voiced)).status == 202
+    assert steps.holding.wait(10)
+    assert_json(set_voice(server, voiced, "even", "off"), 423, {"error": BUSY_TEXT})
+    steps.release()
+    settled(server)
+
+
+def test_a_voice_change_for_an_old_version_is_a_conflict(voiced, serve_sound):
+    answer = post_change(serve_sound(FakeSound()), "0" * 64, {"type": "voice", "item": "even", "value": "mid"})
+    assert_json(answer, 409, {"error": CONFLICT_TEXT, "conflict": True})
+
+
+def test_only_a_sound_name_of_16_lowercase_hex_digits_is_served(voiced, serve_sound):
+    server = serve_sound(FakeSound())
+    sound = until(server, "ready")["id"]
+    path = f"/media/voice/{sound}.mp4"
+    whole = ask(server, "GET", path)
+    assert (whole.status, whole.headers["Content-Type"], whole.body) == (200, "video/mp4", b"a sound")
+    part = ask(server, "GET", path, headers=(("Range", "bytes=2-4"),))
+    assert (part.status, part.headers["Content-Range"], part.body) == (206, "bytes 2-4/7", b"sou")
+    assert ask(server, "GET", path, cookie=None).status == 403
+    folder = sound_path(voiced, sound).parent
+    (folder / f"{sound.upper()}x.mp4").write_bytes(b"not ours")
+    for other in (f"/media/voice/{'0' * 16}.mp4", f"/media/voice/{sound[:-1]}.mp4", f"/media/voice/{sound}0.mp4",
+                  f"/media/voice/{sound.upper()}x.mp4", f"/media/voice/../review-voice/{sound}.mp4",
+                  f"/media/voice/%2e%2e/{sound}.mp4", f"/media/voice/{sound}.mp4/", f"/media/voice/{sound}.wav",
+                  "/media/voice/", f"/media/voice/{'A' * 16}.mp4"):
+        assert_json(ask(server, "GET", other), 404, {"error": SERVER_ERROR_TEXT}, other)
+
+
+def test_stop_during_a_sound_gives_it_up_and_waits_for_it(voiced, serve_sound):
+    fake = FakeSound(held=(DEFAULTS,))
+    server = serve_sound(fake)
+    sound_of(server)
+    assert fake.holding.wait(5)
+    server.stop()
+    assert fake.given_up == [DEFAULTS]
+    assert not [thread for thread in threading.enumerate() if thread.name == "review-sound"]
+    server.ensure_sound()
+    assert fake.calls == [DEFAULTS]  # none starts once the server is closed
+
+
+def test_opening_the_page_clears_what_a_killed_run_left(voiced, monkeypatch):
+    """Also when the sound is there already, so that none is made."""
+    ready = stand_in_make_sound(voiced, DEFAULTS)
+    left = ready.with_name(f"{ready.stem}.00112233445566aa.shaped.wav")
+    left.write_bytes(b"half")
+    os.utime(left, (1, 1))
+    monkeypatch.setattr(review_server, "make_review_video", lambda p: {"video": str(review_video_path(p))})
+    fake = FakeSound()
+    server = ReviewServer(voiced, key=KEY, sound=fake)
+    serve_review(voiced, server_factory=lambda p: server, announce=lambda info: None,
+                 open_browser=lambda url: threading.Thread(target=server.stop).start())
+    assert fake.calls == []
+    assert [path.name for path in ready.parent.iterdir()] == [ready.name]
+
+
+@pytest.mark.parametrize("fail", [(), (DEFAULTS,)], ids=["made", "failed"])
+def test_serve_review_makes_the_first_sound_before_it_announces(voiced, fail, monkeypatch):
+    monkeypatch.setattr(review_server, "make_review_video", lambda p: {"video": str(review_video_path(p))})
+    servers: list[ReviewServer] = []
+    seen: list[dict] = []
+
+    def factory(project: Project) -> ReviewServer:
+        servers.append(ReviewServer(project, key=KEY, sound=FakeSound(fail=fail)))
+        return servers[-1]
+
+    serve_review(voiced, server_factory=factory, announce=lambda info: seen.append(sound_of(servers[0])),
+                 open_browser=lambda url: threading.Thread(target=servers[0].stop).start())
+    assert seen == [{"id": sound_id(voiced, DEFAULTS), "ready": not fail, "failed": bool(fail)}]
 
 
 # ---- serve_review -----------------------------------------------------------------------------

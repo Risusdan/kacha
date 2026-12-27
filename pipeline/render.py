@@ -1,9 +1,10 @@
 """The final render: cut the source on the frame grid, burn in the captions, check the file, name it final.mp4.
 
 render() refuses unless gate 1 was approved for the storyboard as it stands now (project.gate_ok). It then works in
-work/render/: captions.ass, the two static fonts in fonts/, cut.wav (the audio cut at the segments, with a
-short fade at every join), voice.wav (cut.wav through the voice treatment of pipeline.voice: cleaned up and brought
-to -14 LUFS; its log is voice.log), the filter script, render.log. ffmpeg runs in that folder, so the graph names
+work/render/: captions.ass, the two static fonts in fonts/, shaped.wav (the sound of the whole source, treated as the
+voice settings of edit.json say, see pipeline.voice; removed when the render ends), cut.wav (shaped.wav cut at the
+segments, with a short fade at every join), voice.wav (cut.wav at the target loudness; the log of both treatments is
+voice.log), the filter script, render.log. ffmpeg runs in that folder, so the graph names
 only captions.ass and fonts (a studio path with a space or a quote cannot break it), and writes
 out/final.tmp.mp4; that file is renamed to out/final.mp4 only after check_output and check_fontselect found
 nothing wrong. ffmpeg gets two attempts. Each attempt overwrites render.log, so the file holds the log of the
@@ -30,7 +31,7 @@ The captions are burnt in last, over the cards, at the fixed top caption_top_px 
 less its line height), whatever the picture shows and however far it is punched in.
 
 The video bitrate is 12 Mbps for a reel up to about 3 minutes and lower for a longer one, so that the file stays
-under 300 MB (see video_bitrate); the audio is voice.wav as AAC at 192 kbit/s.
+under 300 MB (see video_bitrate); the audio is voice.wav as AAC (AUDIO_BITRATE, voice.AAC).
 
 After the final, render makes out/preview.mp4 (540x960, under 30 MiB) from it as a step of its own (see make_preview):
 a copy small enough to send in a chat, to look at, not to publish. It does not stand in the way of the render: when it
@@ -57,13 +58,14 @@ from pipeline.punch import Shot, base_window, window
 from pipeline.scene_render import check_renderable, render_scenes
 from pipeline.card_place import placed_scenes
 from pipeline.style import font_path, load_style
-from pipeline.voice import treat_voice
+from pipeline.voice import AAC, level_voice, shape_voice
+from pipeline.voice_settings import voice_settings
 from pipeline.words import caption_inputs
 
 FADE_S = 0.01  # the fade at each end of a segment of the audio
 ATTEMPTS = 2
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
-AUDIO_BITRATE = 192_000  # bit/s; -b:a is given _ffmpeg_rate(AUDIO_BITRATE)
+AUDIO_BITRATE = 256_000  # bit/s; -b:a is given _ffmpeg_rate(AUDIO_BITRATE); see voice.AAC for why not less
 # The output spec (spec 8.7) check_output holds the file to.
 MIN_AUDIO_BITRATE = 128_000
 MAX_BITRATE = 25_000_000
@@ -94,11 +96,13 @@ FONT_PREFIX = "NotoSansTC-"  # what libass must report choosing: the static font
 # ---- the audio ---------------------------------------------------------------------------------
 
 
-def cut_audio(src_wav: Path, segments: list[Segment], out_wav: Path, fade_s: float = FADE_S) -> float:
+def cut_audio(src_wav: Path, segments: list[Segment], out_wav: Path, fade_s: float = FADE_S,
+              subtype: str = "PCM_16") -> float:
     """Write the audio of `segments` (source seconds on the frame grid) one after the other to `out_wav`
     and return its length in seconds. The cut is by sample, so a frame is exactly rate / 30 samples (1600
     at 48 kHz). Each segment fades in and out linearly over `fade_s` (less when it is shorter than two
-    fades), so a join does not click. The result is 16-bit PCM of the source's rate and channels."""
+    fades), so a join does not click. The result has the source's rate and channels, as `subtype` (soundfile's name:
+    16-bit PCM, or PCM_24 for a sound that is still to be raised, whose rounding would be raised with it)."""
     try:
         data, rate = sf.read(str(src_wav), dtype="float32", always_2d=True)
     except (OSError, sf.LibsndfileError) as error:
@@ -121,7 +125,7 @@ def cut_audio(src_wav: Path, segments: list[Segment], out_wav: Path, fade_s: flo
         pieces.append(piece)
     cut = np.concatenate(pieces) if pieces else data[:0]
     try:
-        sf.write(str(out_wav), cut, rate, subtype="PCM_16")
+        sf.write(str(out_wav), cut, rate, subtype=subtype)
     except (OSError, sf.LibsndfileError) as error:
         raise PipelineError(f"cannot write {out_wav}: {error}") from error
     return len(cut) / rate
@@ -257,7 +261,7 @@ def build_ffmpeg_args(
         "-/filter_complex", str(filter_script), "-map", "[v]", "-map", "1:a",
         "-c:v", VIDEO_ENCODER, "-b:v", _ffmpeg_rate(rate), "-profile:v", "high", "-r", str(FPS),
         "-fps_mode", "cfr", "-tag:v", "avc1",
-        "-c:a", "aac", "-b:a", _ffmpeg_rate(AUDIO_BITRATE), "-ar", "48000", "-ac", "2",
+        *AAC, "-b:a", _ffmpeg_rate(AUDIO_BITRATE), "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", str(out),
     ]
 
@@ -509,6 +513,18 @@ def _result(final: Path, plan: _Plan, attempts: int) -> dict:
     }
 
 
+def _make_voice(p: Project, plan: _Plan, work: Path) -> None:
+    """work/voice.wav: the sound of the source shaped as the edit's voice settings say, cut, and levelled. Shaped before
+    the cut, so that the review page, which plays the whole source, has the same tone."""
+    settings, shaped, log = voice_settings(plan.edit), work / "shaped.wav", work / "voice.log"
+    try:
+        shape_voice(p.work / "audio48k.wav", shaped, settings, log)
+        cut_audio(shaped, plan.segments, work / "cut.wav", subtype="PCM_24")
+    finally:
+        shaped.unlink(missing_ok=True)  # as long as the source, in 32 bits
+    level_voice(work / "cut.wav", work / "voice.wav", settings, log, aac_bitrate=AUDIO_BITRATE)
+
+
 def _make(p: Project, plan: _Plan, final: Path, runner: Callable) -> dict:
     final.unlink(missing_ok=True)  # first of all: a file of an earlier edit must not stay if this render fails
     (p.out / "preview.mp4").unlink(missing_ok=True)  # nor the preview made from it
@@ -520,8 +536,7 @@ def _make(p: Project, plan: _Plan, final: Path, runner: Callable) -> dict:
         shutil.copyfile(font, work / "fonts" / font.name)
     write_ass(plan.events, plan.style, plan.top_px, plan.edit["captions"]["mode"], work / "captions.ass",
               font=plan.font)
-    cut_audio(p.work / "audio48k.wav", plan.segments, work / "cut.wav")
-    treat_voice(work / "cut.wav", work / "voice.wav", work / "voice.log")
+    _make_voice(p, plan, work)
     clips = render_scenes(p, plan.placed, plan.style)
 
     temp, log = p.out / "final.tmp.mp4", work / "render.log"

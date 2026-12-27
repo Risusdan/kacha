@@ -31,7 +31,7 @@
 <main id="review" class="main" hidden>
   <section class="left">
     <div id="player" class="player">
-      <video id="video" src="media/review.mp4" preload="auto" playsinline></video>
+      <video id="video" preload="auto" playsinline></video>
       <img id="scene-still" class="scene-still" alt="" hidden>
       <div id="caption" class="caption" aria-hidden="true"></div>
       <div id="scene" class="scene-label" hidden></div>
@@ -40,8 +40,10 @@
       <button id="play" class="btn" type="button">▶ 播放</button>
       <span id="clock" class="clock"></span>
       <span class="spacer"></span>
+      <button id="sound" class="btn" type="button" aria-expanded="false" aria-controls="sound-card">聲音</button>
       <button id="slow" class="btn" type="button" aria-pressed="false">0.5×</button>
     </div>
+    <div id="sound-card" class="sound-card" role="group" aria-label="聲音" hidden></div>
     <div id="track" class="track"><div id="playhead" class="playhead"></div></div>
     <div class="track-ends"><span id="track-start"></span><span id="track-end"></span></div>
   </section>
@@ -75,6 +77,7 @@
   <span><i class="swatch ask"></i>橘框：要你決定</span>
   <span><i class="swatch listen"></i>虛線底線：剪接處可能切到字</span>
   <span><i class="swatch asr"></i>紫底：字幕可能有錯字</span>
+  <span><i class="swatch hl"></i>重點字（拖曳選字，按「劃重點」）</span>
   <span><i class="swatch gone"></i>灰字：拿掉或沒講到</span>
   <span class="chat">想用講的：回到 Claude 對話說「1:15 那段保留」也可以</span>
 </footer>
@@ -82,7 +85,9 @@
 <dialog id="confirm" class="dialog">
   <h3>確定輸出成品？</h3>
   <div id="confirm-body"></div>
+  <p id="confirm-unheard" class="warn" hidden>你還沒聽過這個聲音設定。</p>
   <div class="row end">
+    <span id="confirm-wait" class="wait" role="status" hidden>正在換聲音，好了才能輸出</span>
     <button id="confirm-back" class="btn" type="button">回去再看看</button>
     <button id="confirm-go" class="btn primary" type="button">確定，輸出成品</button>
   </div>
